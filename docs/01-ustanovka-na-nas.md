@@ -28,6 +28,9 @@
 
 Должно получиться `/docker/puls-core/docker-compose.yml`, `/docker/puls-core/server/server.js` и так далее.
 
+4. В `docker/puls-core` создайте папку `data`, а в ней две папки: `home` и `workspace`.
+   Synology сам их не создаёт, и без них контейнер не запустится.
+
 ## 3. Заполнить настройки
 
 1. В File Station щёлкните правой кнопкой по `.env.example` → **Копировать**, вставьте в ту же

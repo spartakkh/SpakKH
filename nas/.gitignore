@@ -1,2 +1,5 @@
 .env
-data/
+data/**
+!data/home/
+!data/workspace/
+!data/*/.gitkeep
