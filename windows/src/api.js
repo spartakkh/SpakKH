@@ -30,8 +30,40 @@ function ses() {
   return session.fromPartition(PARTITION);
 }
 
+// Пароль Пульса уходит только на его настоящий адрес или на NAS в домашней сети.
+const OFFICIAL_URL = 'https://puls.pulsfin.com';
+function isAllowedUrl(u) {
+  u = String(u || '').trim().replace(/\/+$/, '');
+  if (u === OFFICIAL_URL) return true;
+  const m = u.match(/^https?:\/\/(\d+)\.(\d+)\.(\d+)\.(\d+)(:\d{1,5})?$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
 function baseUrl() {
-  return String(config.get('serverUrl') || '').trim().replace(/\/+$/, '');
+  const u = String(config.get('serverUrl') || '').trim().replace(/\/+$/, '');
+  return isAllowedUrl(u) ? u : OFFICIAL_URL;
+}
+
+class ServerError extends Error {
+  constructor(message, code, retryAfter) {
+    super(message);
+    this.code = code;
+    this.retryAfter = retryAfter;
+  }
+}
+
+// Общая обработка ответов ядра 0.7+: 401 пароль, 403 пропуск Access, 429 блокировка или лимит.
+function checkReply(r) {
+  const msg = (r.json && r.json.error) || '';
+  if (r.status === 401) return new ServerError('Неверный пароль Пульса. Введите его заново в настройках.', 'TOKEN');
+  if (r.status === 403) return new ServerError(msg || 'Доступ закрыт Cloudflare Access', 'ACCESS_DENIED');
+  if (r.status === 429) {
+    const sec = Number(r.retryAfter) || 60;
+    const wait = sec >= 120 ? `${Math.ceil(sec / 60)} мин` : `${sec} с`;
+    return new ServerError(`${msg || 'Слишком много запросов'}. Подождите ${wait}.`, 'LIMIT', sec);
+  }
+  return null;
 }
 
 function accessHeaders() {
@@ -101,7 +133,8 @@ function request({ method = 'GET', path, body, headers = {}, auth = true, onChun
         } catch {
           /* не JSON */
         }
-        resolve({ status, json, text, type });
+        const ra = res.headers['retry-after'];
+        resolve({ status, json, text, type, retryAfter: Array.isArray(ra) ? ra[0] : ra });
       });
       res.on('error', fail);
     });
@@ -129,7 +162,8 @@ async function health() {
 
 async function status() {
   const r = await request({ path: '/api/status' });
-  if (r.status === 401) throw Object.assign(new Error('Неверный пароль Пульса'), { code: 'TOKEN' });
+  const e = checkReply(r);
+  if (e) throw e;
   if (r.status !== 200) throw new Error((r.json && r.json.error) || `Код ${r.status}`);
   return r.json;
 }
@@ -164,7 +198,8 @@ async function chat({ message, sessionId, onEvent, signal }) {
     onChunk: parse,
     signal,
   });
-  if (r.status === 401) throw Object.assign(new Error('Неверный пароль Пульса. Откройте настройки.'), { code: 'TOKEN' });
+  const e = checkReply(r);
+  if (e) throw e;
   if (r.status === 409) throw new Error('Пульс ещё отвечает в этой беседе. Подождите или нажмите «Стоп».');
   if (r.status !== 200) throw new Error((r.json && r.json.error) || `Пульс ответил кодом ${r.status}`);
   if (buffer.trim()) parse('\n\n');
@@ -217,4 +252,4 @@ async function logoutAccess() {
   await ses().clearStorageData({ storages: ['cookies'] });
 }
 
-module.exports = { health, status, chat, stop, login, logoutAccess, AccessError };
+module.exports = { health, status, chat, stop, login, logoutAccess, AccessError, isAllowedUrl, OFFICIAL_URL };

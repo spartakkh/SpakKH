@@ -235,11 +235,11 @@ document.addEventListener('drop', async (e) => {
   const parts = [];
   for (const f of e.dataTransfer.files) {
     const isText = TEXT_EXT.test(f.name) || f.type.startsWith('text/');
-    if (isText && f.size <= 300 * 1024) {
+    if (isText && f.size <= 150 * 1024) {
       const body = await f.text();
       parts.push(`Файл ${f.name}:\n\`\`\`\n${body}\n\`\`\``);
     } else {
-      add('info', `${f.name}: передать можно только текстовые файлы до 300 КБ. Большие файлы и DWG положите в папку на NAS и назовите Пульсу путь.`, { store: false });
+      add('info', `${f.name}: передать можно только текстовые файлы до 150 КБ. Большие файлы и DWG положите в папку на NAS и назовите Пульсу путь.`, { store: false });
     }
   }
   if (parts.length) {
@@ -275,7 +275,7 @@ function applyState(s) {
   } else if (s.conn === 'login') {
     dot.classList.add('attention');
     text.textContent = 'нужен вход';
-    showBanner('Cloudflare просит войти: почта и код из письма.', 'Войти', () => puls.accessLogin());
+    showBanner(/^Доступ закрыт/.test(s.lastError || '') ? s.lastError : 'Cloudflare просит войти: почта и код из письма.', 'Войти', () => puls.accessLogin());
   } else if (s.conn === 'token') {
     dot.classList.add('attention');
     text.textContent = 'нужен пароль';

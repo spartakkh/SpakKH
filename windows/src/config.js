@@ -75,10 +75,12 @@ function publicView() {
 
 function encrypt(text) {
   if (!text) return '';
+  // В Windows safeStorage шифрует через DPAPI текущего пользователя.
   if (safeStorage.isEncryptionAvailable()) {
     return 'enc:' + safeStorage.encryptString(String(text)).toString('base64');
   }
-  return 'b64:' + Buffer.from(String(text)).toString('base64');
+  if (process.platform === 'win32') throw new Error('Windows не дала зашифровать пароль, он не сохранён');
+  return 'b64:' + Buffer.from(String(text)).toString('base64'); // только для разработки не в Windows
 }
 
 function decrypt(stored) {

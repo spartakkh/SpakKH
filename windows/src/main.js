@@ -26,6 +26,11 @@ const state = {
   lastError: '',
 };
 let chatAbort = null;
+// После неверного пароля сервер считает попытки (5 подряд блокируют адрес на час),
+// поэтому, пока пароль не исправлен, программа не стучится с ним снова.
+let tokenRejected = false;
+let pauseUntil = 0;
+const MAX_MESSAGE_BYTES = 200 * 1024;
 let currentSkin = null;
 
 function sendSkin(skin) {
@@ -341,16 +346,28 @@ function setConn(conn, err = '') {
   pushState();
 }
 
+function handleServerError(err) {
+  if (err.code === 'ACCESS') setConn('login', err.message);
+  else if (err.code === 'ACCESS_DENIED') setConn('login', err.message);
+  else if (err.code === 'TOKEN') {
+    tokenRejected = true;
+    setConn('token', err.message);
+  } else if (err.code === 'LIMIT') {
+    pauseUntil = Date.now() + (err.retryAfter || 60) * 1000;
+    setConn('offline', err.message);
+  } else setConn('offline', err.message);
+}
+
 async function checkConnection() {
   try {
     await api.health();
     if (!config.get('token')) return setConn('token', 'Введите пароль Пульса в настройках');
+    if (tokenRejected) return setConn('token', 'Неверный пароль Пульса. Введите его заново в настройках.');
+    if (Date.now() < pauseUntil) return { ...state };
     await api.status();
     setConn('ok');
   } catch (err) {
-    if (err.code === 'ACCESS') setConn('login', err.message);
-    else if (err.code === 'TOKEN') setConn('token', err.message);
-    else setConn('offline', err.message);
+    handleServerError(err);
   }
   return { ...state };
 }
@@ -378,7 +395,15 @@ ipcMain.handle('settings:set', async (e, patch) => {
   const clean = { ...patch };
   // Пустое поле пароля значит «не менять».
   for (const k of ['token', 'cfClientSecret']) if (clean[k] === '' || clean[k] == null) delete clean[k];
-  config.set(clean);
+  if ('serverUrl' in clean && !api.isAllowedUrl(clean.serverUrl)) {
+    return { ...state, conn: 'offline', lastError: `Адрес не подходит. Можно только ${api.OFFICIAL_URL} или адрес NAS в домашней сети (например http://192.168.1.10:8787).` };
+  }
+  if (clean.token || clean.cfClientId || clean.cfClientSecret || 'serverUrl' in clean) tokenRejected = false;
+  try {
+    config.set(clean);
+  } catch (err) {
+    return { ...state, conn: 'offline', lastError: err.message };
+  }
   const problems = registerHotkeys();
   applyAutostart();
   if ('orbVisible' in clean) setOrbVisible(Boolean(clean.orbVisible));
@@ -426,6 +451,16 @@ ipcMain.handle('access:login', async () => {
 
 ipcMain.handle('chat:send', async (e, message) => {
   if (state.busy) return { ok: false, error: 'Пульс ещё отвечает' };
+  if (Buffer.byteLength(String(message)) > MAX_MESSAGE_BYTES) {
+    const error = 'Сообщение слишком большое (больше 200 КБ). Сократите текст или файл.';
+    chatWin.webContents.send('chat:event', { type: 'error', message: error });
+    return { ok: false, error };
+  }
+  if (tokenRejected) {
+    const error = 'Пароль Пульса не подошёл. Откройте ⚙ и введите его заново.';
+    chatWin.webContents.send('chat:event', { type: 'error', message: error });
+    return { ok: false, error };
+  }
   state.busy = true;
   pushState();
   const send = (ev) => {
@@ -441,7 +476,7 @@ ipcMain.handle('chat:send', async (e, message) => {
     try {
       await attempt();
     } catch (err) {
-      if (err.code !== 'ACCESS') throw err;
+      if (err.code !== 'ACCESS' && err.code !== 'ACCESS_DENIED') throw err;
       setConn('login', err.message);
       if (config.get('accessMode') !== 'login') throw new Error('Cloudflare не пропускает служебный токен. Проверьте его в настройках.');
       if (!(await api.login(chatWin))) throw new Error('Вход через Cloudflare не завершён');
@@ -450,7 +485,7 @@ ipcMain.handle('chat:send', async (e, message) => {
     if (state.conn !== 'ok') checkConnection();
     return { ok: true };
   } catch (err) {
-    if (err.code === 'TOKEN') setConn('token', err.message);
+    if (err.code) handleServerError(err);
     send({ type: 'error', message: err.message });
     return { ok: false, error: err.message };
   } finally {
