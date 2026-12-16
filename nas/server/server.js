@@ -17,7 +17,7 @@ const VERSION = '0.2.0';
 const config = {
   port: Number(process.env.PORT || 8787),
   host: process.env.HOST || '0.0.0.0',
-  token: process.env.PULS_TOKEN || '',
+  token: (process.env.PULS_TOKEN || '').trim(),
   workdir: process.env.PULS_WORKDIR || '/workspace',
   claudeBin: process.env.PULS_CLAUDE_BIN || 'claude',
   permissionMode: process.env.PULS_PERMISSION_MODE || 'bypassPermissions',
@@ -30,12 +30,16 @@ const config = {
   maxBodyBytes: 1024 * 1024,
 };
 
-if (!config.token || config.token.length < 16 || config.token.startsWith('замените')) {
-  console.error(
-    '[puls] PULS_TOKEN не задан или короче 16 символов. ' +
-      'Задайте длинный пароль в .env, без него сервер не запустится.'
-  );
-  process.exit(1);
+{
+  const t = config.token;
+  let problem = '';
+  if (!t) problem = 'PULS_TOKEN пустой: Пульс не видит пароль в .env (файл не сохранён, назван иначе, или пароль на другой строке).';
+  else if (/^(замените|сюда)/.test(t)) problem = 'в PULS_TOKEN остался текст-заготовка, а не ваш пароль.';
+  else if (t.length < 16) problem = `PULS_TOKEN слишком короткий (${t.length} символов), нужно не меньше 16.`;
+  if (problem) {
+    console.error('[puls] Не запускаюсь: ' + problem + ' Исправьте .env и нажмите «Собрать».');
+    process.exit(1);
+  }
 }
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
