@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { createTelegramBot } = require('./telegram');
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -134,6 +134,32 @@ try {
 } catch {
   rulesText = '';
 }
+
+// Что реально установлено в контейнере: Пульс узнаёт это из системной подсказки,
+// а не гадает.
+function detectTools() {
+  const { execFileSync } = require('node:child_process');
+  const has = (cmd, args) => {
+    try {
+      return execFileSync(cmd, args, { timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] })
+        .toString()
+        .trim()
+        .split('\n')[0];
+    } catch {
+      return '';
+    }
+  };
+  const dwg = has('dwg2dxf', ['--version']);
+  const ezdxf = has('python3', ['-c', 'import ezdxf; print(ezdxf.__version__)']);
+  return [
+    `Версия Пульса: ${VERSION}.`,
+    dwg ? `DWG доступен: dwg2dxf и dxf2dwg установлены (${dwg}).` : 'DWG недоступен: LibreDWG не установлен.',
+    ezdxf ? `DXF доступен: ezdxf ${ezdxf} установлен.` : 'DXF недоступен: ezdxf не установлен.',
+  ].join('\n');
+}
+const toolsText = detectTools();
+log(toolsText.replace(/\n/g, ' '));
+if (toolsText) rulesText = `${rulesText}\n\n## Состояние контейнера\n${toolsText}`.trim();
 
 function buildArgs(sessionId) {
   const args = [
