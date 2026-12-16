@@ -10,7 +10,8 @@ const path = require('node:path');
 
 const MAX_MESSAGE = 4000; // лимит Телеграма 4096 символов, оставляем запас
 
-function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit }) {
+function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users }) {
+  let botName = '';
   const api = `${apiBase || 'https://api.telegram.org'}/bot${token}`;
   const allowed = new Set(allowedIds.map(String));
   const stateFile = path.join(stateDir, 'telegram-sessions.json');
@@ -83,7 +84,31 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     const userId = msg.from && msg.from.id;
     const text = (msg.text || msg.caption || '').trim();
 
-    if (!allowed.has(String(userId))) {
+    const isOwner = allowed.has(String(userId));
+    let guest = !isOwner && users ? users.byTelegram(userId) : null;
+
+    // Гость пришёл по ссылке-приглашению: /start КОД
+    const startCode = text.match(/^\/start\s+([A-Za-z0-9_-]{8,64})$/);
+    if (!isOwner && !guest && startCode && users && msg.chat.type === 'private') {
+      const r = users.accept(startCode[1], msg.from);
+      if (r.error) {
+        if (audit) audit.write({ ev: 'invite_bad', user: userId });
+        await send(chatId, r.error + ' Попросите хозяина прислать новое.');
+        return;
+      }
+      if (audit) {
+        audit.write({ ev: 'invite_accepted', user: userId, name: r.user.name });
+        audit.alert(`гость «${r.user.name}» (${msg.from.username ? '@' + msg.from.username : 'ID ' + userId}) принял приглашение. Отозвать: /revoke ${userId}`);
+      }
+      await send(
+        chatId,
+        `Здравствуйте, ${r.user.name}! Я Пульс. Пишите мне, я отвечу и могу поискать в интернете.\n\n` +
+          `Ваш личный ключ для веб-версии (сохраните, больше он не покажется):\n${r.webKey}`
+      );
+      return;
+    }
+
+    if (!isOwner && !guest) {
       const uname = msg.from && msg.from.username ? '@' + msg.from.username : 'без имени';
       log(`telegram: чужой пользователь ${userId} (${uname})`);
       if (audit) audit.write({ ev: 'tg_stranger', user: userId, username: uname });
@@ -99,15 +124,56 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
       return;
     }
     if (msg.chat.type !== 'private') return; // в группах молчим
-    if (flooded(chatId, 20)) {
+    if (flooded(chatId, isOwner ? 20 : 10)) {
       if (floods.get(chatId).length === 21) await send(chatId, 'Слишком много сообщений подряд, подождите минуту.');
       return;
     }
 
+    // Команды хозяина: приглашения и гости.
+    if (isOwner && users) {
+      const inv = text.match(/^\/invite(?:\s+(.+?))?(?:\s+(\d{1,3})ч)?$/i);
+      if (inv) {
+        const name = (inv[1] || 'Гость').trim();
+        const hours = Math.min(Number(inv[2] || 24), 168);
+        const code = users.createInvite(name, hours);
+        if (audit) audit.write({ ev: 'invite_created', name, hours });
+        await send(
+          chatId,
+          `Приглашение для «${name}», действует ${hours} ч, сработает один раз.\n` +
+            `Перешлите эту ссылку человеку:\nhttps://t.me/${botName}?start=${code}\n\n` +
+            'Гость сможет разговаривать с Пульсом и искать в интернете, но не увидит ваш NAS, сайт и файлы.'
+        );
+        return;
+      }
+      if (text === '/users') {
+        const l = users.list();
+        const lines = l.users.map((u) => `• ${u.name}${u.username ? ' @' + u.username : ''}, ID ${u.id}, с ${u.added.slice(0, 10)}`);
+        await send(
+          chatId,
+          (lines.length ? 'Гости:\n' + lines.join('\n') : 'Гостей нет.') +
+            `\nНеиспользованных приглашений: ${l.invites.length}.\nОтозвать: /revoke ID или имя`
+        );
+        return;
+      }
+      const rv = text.match(/^\/revoke\s+(.+)$/);
+      if (rv) {
+        const u = users.revoke(rv[1]);
+        if (u && audit) audit.write({ ev: 'revoked', user: u.id, name: u.name });
+        await send(chatId, u ? `Доступ гостя «${u.name}» отозван.` : 'Такого гостя нет. Список: /users');
+        return;
+      }
+    }
+
     if (text === '/start' || text === '/help') {
+      if (!isOwner) {
+        await send(chatId, 'Я Пульс. Пишите мне как обычно.\n/new: новая беседа\n/stop: остановить ответ');
+        return;
+      }
       await send(
         chatId,
-        'Я Пульс. Пишите мне как обычно.\n/new: начать новую беседу\n/stop: остановить текущий ответ'
+        'Я Пульс. Пишите мне как обычно.\n/new: начать новую беседу\n/stop: остановить текущий ответ\n' +
+          '/invite Имя: приглашение гостю (можно добавить срок, например /invite Анна 48ч)\n' +
+          '/users: гости\n/revoke ID: отозвать доступ'
       );
       return;
     }
@@ -144,7 +210,8 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     const tools = [];
 
     await new Promise((resolve) => {
-      const child = runClaude({ message: text, sessionId, source: 'telegram' }, (ev) => {
+      const user = isOwner ? undefined : { role: 'guest', id: guest.id, name: guest.name };
+      const child = runClaude({ message: text, sessionId, source: isOwner ? 'telegram' : 'telegram-guest', user }, (ev) => {
         if (ev.type === 'session') {
           sessions[chatId] = ev.session_id;
           saveSessions();
@@ -171,6 +238,7 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
   async function loop() {
     try {
       const me = await call('getMe');
+      botName = me.username;
       log(`telegram: бот @${me.username} запущен, разрешённых ID: ${allowed.size}`);
       await call('setMyCommands', {
         commands: [

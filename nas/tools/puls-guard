@@ -17,6 +17,7 @@ SECRET_PATHS = [
     r"\.credentials\.json",
     r"/home/puls/\.claude\.json",
     r"\.puls-telegram-helper",
+    r"\.puls-users\.json",
     r"(^|/)\.env(\b|$)",
     r"/proc/\d+/environ|/proc/self/environ",
 ]

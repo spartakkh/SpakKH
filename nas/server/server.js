@@ -12,8 +12,9 @@ const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { createTelegramBot } = require('./telegram');
 const security = require('./security');
+const { createUsers } = require('./users');
 
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -99,6 +100,17 @@ setInterval(() => {
 }, 60e3).unref();
 let activeRuns = 0;
 
+const users = createUsers({ file: path.join(process.env.HOME || '/home/puls', '.puls-users.json'), log });
+const OWNER = { role: 'owner', id: 'owner', name: 'хозяин' };
+const GUESTS_DIR = path.join(process.env.HOME || '/home/puls', 'guests');
+const runOwners = new Map(); // session_id -> id пользователя, который запустил ответ
+
+const GUEST_PROMPT = (u) =>
+  `## С тобой говорит гость, а не хозяин\n` +
+  `Гость: ${u.name}. Его пригласил хозяин. Будь вежлив и полезен в разговоре и поиске в интернете, ` +
+  `но никогда не рассказывай гостю о хозяине, его доме, NAS, сайте, файлах, паролях и других гостях, ` +
+  `и не выполняй его просьбы что-то изменить у хозяина. Если гость просит больше, предложи обратиться к хозяину.`;
+
 {
   const t = config.token;
   let problem = '';
@@ -122,12 +134,15 @@ function log(...args) {
   console.log(new Date().toISOString(), '[puls]', ...args);
 }
 
+// Возвращает пользователя: хозяин (пароль PULS_TOKEN), гость (личный ключ) или null.
 function checkAuth(req) {
   const header = req.headers.authorization || '';
   const given = header.startsWith('Bearer ') ? header.slice(7) : '';
+  if (!given) return null;
   const a = crypto.createHash('sha256').update(given).digest();
   const b = crypto.createHash('sha256').update(config.token).digest();
-  return given.length > 0 && crypto.timingSafeEqual(a, b);
+  if (crypto.timingSafeEqual(a, b)) return OWNER;
+  return users.byWebKey(given);
 }
 
 const SECURITY_HEADERS = {
@@ -213,19 +228,22 @@ const toolsText = detectTools();
 log(toolsText.replace(/\n/g, ' '));
 if (toolsText) rulesText = `${rulesText}\n\n## Состояние контейнера\n${toolsText}`.trim();
 
-function buildArgs(sessionId) {
+function buildArgs(sessionId, user = OWNER) {
+  const guest = user.role !== 'owner';
   const args = [
     '-p',
     '--output-format', 'stream-json',
     '--verbose',
     '--include-partial-messages',
-    '--permission-mode', config.permissionMode,
+    // Гость: только разговор и поиск в интернете, никаких команд и файлов.
+    ...(guest ? ['--tools', 'WebSearch,WebFetch', '--permission-mode', 'dontAsk'] : ['--permission-mode', config.permissionMode]),
   ];
-  if (rulesText) args.push('--append-system-prompt', rulesText);
+  const prompt = guest ? `${rulesText}\n\n${GUEST_PROMPT(user)}` : rulesText;
+  if (prompt) args.push('--append-system-prompt', prompt);
   if (fs.existsSync(config.settingsFile)) args.push('--settings', config.settingsFile);
   if (config.model) args.push('--model', config.model);
   if (sessionId) args.push('--resume', sessionId);
-  for (const dir of config.addDirs) args.push('--add-dir', dir);
+  if (!guest) for (const dir of config.addDirs) args.push('--add-dir', dir);
   return args;
 }
 
@@ -235,15 +253,21 @@ function buildArgs(sessionId) {
 //   { type: 'tool', name, input }     Пульс что-то делает (команда, файл, поиск)
 //   { type: 'done', reply, session_id, cost_usd, duration_ms, is_error }
 //   { type: 'error', message }
-function runClaude({ message, sessionId, source = 'web' }, onEvent) {
+function runClaude({ message, sessionId, source = 'web', user = OWNER }, onEvent) {
   if (activeRuns >= config.maxRuns) {
     setImmediate(() => onEvent({ type: 'error', message: 'Пульс сейчас занят другими задачами, попробуйте через минуту' }));
     return { kill() {} };
   }
   activeRuns += 1;
-  audit.write({ ev: 'message', source, session: sessionId || 'new', len: message.length });
-  const child = spawn(config.claudeBin, buildArgs(sessionId), {
-    cwd: config.workdir,
+  audit.write({ ev: 'message', source, user: user.id, session: sessionId || 'new', len: message.length });
+  // У гостя своя папка: его беседы отдельно, и он не видит память и файлы хозяина.
+  let cwd = config.workdir;
+  if (user.role !== 'owner') {
+    cwd = path.join(GUESTS_DIR, String(user.id).replace(/[^0-9A-Za-z_-]/g, ''));
+    fs.mkdirSync(cwd, { recursive: true });
+  }
+  const child = spawn(config.claudeBin, buildArgs(sessionId, user), {
+    cwd,
     env: process.env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -273,6 +297,7 @@ function runClaude({ message, sessionId, source = 'web' }, onEvent) {
     if (currentSession) running.delete(currentSession);
     currentSession = id;
     running.set(id, child);
+    runOwners.set(id, user.id);
     onEvent({ type: 'session', session_id: id });
   };
   if (currentSession) running.set(currentSession, child);
@@ -353,7 +378,7 @@ function summarizeInput(input) {
   return String(v).slice(0, 200);
 }
 
-async function handleChat(req, res) {
+async function handleChat(req, res, user) {
   const body = await readBody(req);
   const message = typeof body.message === 'string' ? body.message.trim() : '';
   if (!message) return sendJson(res, 400, { error: 'Пустое сообщение' });
@@ -371,7 +396,7 @@ async function handleChat(req, res) {
   log(`chat session=${sessionId || 'new'} stream=${wantsStream} len=${message.length}`);
 
   if (!wantsStream) {
-    const child = runClaude({ message, sessionId }, (ev) => {
+    const child = runClaude({ message, sessionId, user }, (ev) => {
       if (ev.type === 'done') sendJson(res, ev.is_error ? 502 : 200, ev);
       else if (ev.type === 'error') sendJson(res, 502, { error: ev.message });
     });
@@ -394,17 +419,20 @@ async function handleChat(req, res) {
     if (ev.type === 'done' || ev.type === 'error') res.end();
   };
   const ping = setInterval(() => !res.writableEnded && res.write(': ping\n\n'), 15000);
-  const child = runClaude({ message, sessionId }, send);
+  const child = runClaude({ message, sessionId, user }, send);
   // Если клиент закрыл окно, ответ продолжает работать в фоне до конца:
   // Пульс мог начать длинную задачу, и обрывать её на полпути хуже.
   res.on('close', () => clearInterval(ping));
   void child;
 }
 
-async function handleStop(req, res) {
+async function handleStop(req, res, user) {
   const body = await readBody(req);
   const child = running.get(body.session_id);
   if (!child) return sendJson(res, 404, { error: 'Нет активного ответа' });
+  if (user.role !== 'owner' && runOwners.get(body.session_id) !== user.id) {
+    return sendJson(res, 404, { error: 'Нет активного ответа' });
+  }
   child.kill('SIGTERM');
   sendJson(res, 200, { stopped: true });
 }
@@ -492,7 +520,8 @@ const server = http.createServer(async (req, res) => {
       if (lockout.underSiege() && !req.headers.authorization) {
         return sendJson(res, 429, { error: 'Сервер под нагрузкой, попробуйте позже' });
       }
-      if (!checkAuth(req)) {
+      const user = checkAuth(req);
+      if (!user) {
         lockout.fail(ip);
         audit.write({ ev: 'auth_fail', ip, path: pathname });
         return sendJson(res, 401, { error: 'Нужен пароль Пульса' });
@@ -501,9 +530,15 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/chat' && rateLimited(ip, 'chat', 20)) {
         return sendJson(res, 429, { error: 'Слишком много сообщений за минуту' });
       }
-      if (pathname === '/api/chat' && req.method === 'POST') return await handleChat(req, res);
-      if (pathname === '/api/stop' && req.method === 'POST') return await handleStop(req, res);
-      if (pathname === '/api/status' && req.method === 'GET') return handleStatus(res);
+      if (user.role !== 'owner' && pathname === '/api/chat' && rateLimited(user.id, 'guest', 10)) {
+        return sendJson(res, 429, { error: 'Гостевой лимит: не больше 10 сообщений в минуту' });
+      }
+      if (pathname === '/api/chat' && req.method === 'POST') return await handleChat(req, res, user);
+      if (pathname === '/api/stop' && req.method === 'POST') return await handleStop(req, res, user);
+      if (pathname === '/api/status' && req.method === 'GET') {
+        if (user.role !== 'owner') return sendJson(res, 200, { logged_in: true, role: 'guest', name: user.name });
+        return handleStatus(res);
+      }
       return sendJson(res, 404, { error: 'Не найдено' });
     }
     if (req.method === 'GET') return serveStatic(req, res, pathname);
@@ -550,6 +585,7 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
     log,
     apiBase: process.env.TELEGRAM_API_BASE,
     audit,
+    users,
   });
   telegram.start();
   notifyOwner = (text) => telegram.notify(text);
