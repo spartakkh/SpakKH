@@ -1,0 +1,356 @@
+// Пульс: сервер ядра на NAS.
+// Принимает сообщения по HTTP и передаёт их Claude Code (claude -p),
+// ответ отдаёт целиком (JSON) или по кусочкам (SSE).
+// Без внешних зависимостей: только встроенные модули Node.js.
+
+'use strict';
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawn, execFile } = require('node:child_process');
+
+const VERSION = '0.1.0';
+
+const config = {
+  port: Number(process.env.PORT || 8787),
+  host: process.env.HOST || '0.0.0.0',
+  token: process.env.PULS_TOKEN || '',
+  workdir: process.env.PULS_WORKDIR || '/workspace',
+  claudeBin: process.env.PULS_CLAUDE_BIN || 'claude',
+  permissionMode: process.env.PULS_PERMISSION_MODE || 'bypassPermissions',
+  model: process.env.PULS_MODEL || '',
+  addDirs: (process.env.PULS_ADD_DIRS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+  timeoutMs: Number(process.env.PULS_TIMEOUT_MS || 15 * 60 * 1000),
+  maxBodyBytes: 1024 * 1024,
+};
+
+if (!config.token || config.token.length < 16 || config.token.startsWith('замените')) {
+  console.error(
+    '[puls] PULS_TOKEN не задан или короче 16 символов. ' +
+      'Задайте длинный пароль в .env, без него сервер не запустится.'
+  );
+  process.exit(1);
+}
+
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const SESSION_ID_RE = /^[0-9a-f-]{8,64}$/i;
+
+// Запущенные процессы Claude: session_id -> child. Нужны, чтобы не запускать
+// два ответа в одной беседе одновременно и чтобы их можно было остановить.
+const running = new Map();
+
+function log(...args) {
+  console.log(new Date().toISOString(), '[puls]', ...args);
+}
+
+function checkAuth(req) {
+  const header = req.headers.authorization || '';
+  const given = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const a = crypto.createHash('sha256').update(given).digest();
+  const b = crypto.createHash('sha256').update(config.token).digest();
+  return given.length > 0 && crypto.timingSafeEqual(a, b);
+}
+
+function sendJson(res, status, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(data),
+    'Cache-Control': 'no-store',
+  });
+  res.end(data);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > config.maxBodyBytes) {
+        reject(Object.assign(new Error('Слишком большой запрос'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch {
+        reject(Object.assign(new Error('Ожидался JSON'), { status: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function buildArgs(sessionId) {
+  const args = [
+    '-p',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    '--permission-mode', config.permissionMode,
+  ];
+  if (config.model) args.push('--model', config.model);
+  if (sessionId) args.push('--resume', sessionId);
+  for (const dir of config.addDirs) args.push('--add-dir', dir);
+  return args;
+}
+
+// Запускает Claude Code с одним сообщением и вызывает onEvent для каждого события:
+//   { type: 'session', session_id }
+//   { type: 'delta', text }           кусочек ответа, пока он пишется
+//   { type: 'tool', name, input }     Пульс что-то делает (команда, файл, поиск)
+//   { type: 'done', reply, session_id, cost_usd, duration_ms, is_error }
+//   { type: 'error', message }
+function runClaude({ message, sessionId }, onEvent) {
+  const child = spawn(config.claudeBin, buildArgs(sessionId), {
+    cwd: config.workdir,
+    env: process.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let currentSession = sessionId || null;
+  let finished = false;
+  let stderr = '';
+  let buffer = '';
+  let lastAssistantText = '';
+
+  const finish = (event) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    if (currentSession) running.delete(currentSession);
+    onEvent(event);
+  };
+
+  const timer = setTimeout(() => {
+    child.kill('SIGTERM');
+    finish({ type: 'error', message: 'Превышено время ожидания ответа' });
+  }, config.timeoutMs);
+
+  const track = (id) => {
+    if (!id || id === currentSession) return;
+    if (currentSession) running.delete(currentSession);
+    currentSession = id;
+    running.set(id, child);
+    onEvent({ type: 'session', session_id: id });
+  };
+  if (currentSession) running.set(currentSession, child);
+
+  const handleLine = (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (msg.session_id) track(msg.session_id);
+
+    if (msg.type === 'stream_event' && msg.event) {
+      const ev = msg.event;
+      if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') {
+        onEvent({ type: 'delta', text: ev.delta.text });
+      }
+    } else if (msg.type === 'assistant' && msg.message && Array.isArray(msg.message.content)) {
+      for (const block of msg.message.content) {
+        if (block.type === 'tool_use') {
+          onEvent({ type: 'tool', name: block.name, input: summarizeInput(block.input) });
+        } else if (block.type === 'text' && block.text) {
+          lastAssistantText = block.text;
+        }
+      }
+    } else if (msg.type === 'result') {
+      finish({
+        type: 'done',
+        reply: typeof msg.result === 'string' ? msg.result : lastAssistantText,
+        session_id: msg.session_id || currentSession,
+        cost_usd: msg.total_cost_usd ?? null,
+        duration_ms: msg.duration_ms ?? null,
+        is_error: Boolean(msg.is_error),
+      });
+    }
+  };
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      handleLine(buffer.slice(0, idx));
+      buffer = buffer.slice(idx + 1);
+    }
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk).slice(-4000);
+  });
+  child.on('error', (err) => {
+    finish({ type: 'error', message: `Не удалось запустить Claude Code: ${err.message}` });
+  });
+  child.on('close', (code) => {
+    if (buffer) handleLine(buffer);
+    if (!finished) {
+      finish({
+        type: 'error',
+        message:
+          code === null
+            ? 'Ответ остановлен'
+            : `Claude Code завершился с кодом ${code}. ${stderr.trim()}`.trim(),
+      });
+    }
+  });
+
+  child.stdin.end(message);
+  return child;
+}
+
+function summarizeInput(input) {
+  if (!input || typeof input !== 'object') return '';
+  const v = input.command || input.file_path || input.pattern || input.url || input.query || input.description || '';
+  return String(v).slice(0, 200);
+}
+
+async function handleChat(req, res) {
+  const body = await readBody(req);
+  const message = typeof body.message === 'string' ? body.message.trim() : '';
+  if (!message) return sendJson(res, 400, { error: 'Пустое сообщение' });
+
+  const sessionId = body.session_id || null;
+  if (sessionId && !SESSION_ID_RE.test(sessionId)) {
+    return sendJson(res, 400, { error: 'Неверный session_id' });
+  }
+  if (sessionId && running.has(sessionId)) {
+    return sendJson(res, 409, { error: 'Пульс ещё отвечает в этой беседе' });
+  }
+
+  const wantsStream =
+    body.stream === true || (req.headers.accept || '').includes('text/event-stream');
+  log(`chat session=${sessionId || 'new'} stream=${wantsStream} len=${message.length}`);
+
+  if (!wantsStream) {
+    const child = runClaude({ message, sessionId }, (ev) => {
+      if (ev.type === 'done') sendJson(res, ev.is_error ? 502 : 200, ev);
+      else if (ev.type === 'error') sendJson(res, 502, { error: ev.message });
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) child.kill('SIGTERM');
+    });
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-store',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  const send = (ev) => {
+    if (res.writableEnded) return;
+    res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+    if (ev.type === 'done' || ev.type === 'error') res.end();
+  };
+  const ping = setInterval(() => !res.writableEnded && res.write(': ping\n\n'), 15000);
+  const child = runClaude({ message, sessionId }, send);
+  // Если клиент закрыл окно, ответ продолжает работать в фоне до конца:
+  // Пульс мог начать длинную задачу, и обрывать её на полпути хуже.
+  res.on('close', () => clearInterval(ping));
+  void child;
+}
+
+async function handleStop(req, res) {
+  const body = await readBody(req);
+  const child = running.get(body.session_id);
+  if (!child) return sendJson(res, 404, { error: 'Нет активного ответа' });
+  child.kill('SIGTERM');
+  sendJson(res, 200, { stopped: true });
+}
+
+function handleStatus(res) {
+  execFile(config.claudeBin, ['auth', 'status', '--json'], { timeout: 20000 }, (err, stdout) => {
+    let auth = null;
+    try {
+      auth = JSON.parse(stdout);
+    } catch {
+      /* ignore */
+    }
+    sendJson(res, 200, {
+      version: VERSION,
+      logged_in: Boolean(auth && auth.loggedIn),
+      auth_method: auth ? auth.authMethod : null,
+      login_expires_at: auth ? auth.loginExpiresAt : null,
+      workdir: config.workdir,
+      add_dirs: config.addDirs,
+      permission_mode: config.permissionMode,
+      busy_sessions: running.size,
+      error: err && !auth ? err.message : undefined,
+    });
+  });
+}
+
+const STATIC_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+function serveStatic(req, res, pathname) {
+  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const file = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (!file.startsWith(PUBLIC_DIR + path.sep)) return sendJson(res, 404, { error: 'Не найдено' });
+  fs.readFile(file, (err, data) => {
+    if (err) return sendJson(res, 404, { error: 'Не найдено' });
+    res.writeHead(200, {
+      'Content-Type': STATIC_TYPES[path.extname(file)] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
+    res.end(data);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const { pathname } = new URL(req.url, 'http://localhost');
+  try {
+    if (pathname === '/api/health') {
+      return sendJson(res, 200, { ok: true, name: 'puls', version: VERSION });
+    }
+    if (pathname.startsWith('/api/')) {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Нужен пароль Пульса' });
+      if (pathname === '/api/chat' && req.method === 'POST') return await handleChat(req, res);
+      if (pathname === '/api/stop' && req.method === 'POST') return await handleStop(req, res);
+      if (pathname === '/api/status' && req.method === 'GET') return handleStatus(res);
+      return sendJson(res, 404, { error: 'Не найдено' });
+    }
+    if (req.method === 'GET') return serveStatic(req, res, pathname);
+    sendJson(res, 405, { error: 'Метод не поддерживается' });
+  } catch (err) {
+    log('error', err.message);
+    if (!res.headersSent) sendJson(res, err.status || 500, { error: err.message });
+    else res.end();
+  }
+});
+
+server.listen(config.port, config.host, () => {
+  log(`Пульс ${VERSION} слушает http://${config.host}:${config.port}, рабочая папка ${config.workdir}`);
+});
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    log(`получен ${sig}, останавливаюсь`);
+    for (const child of running.values()) child.kill('SIGTERM');
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  });
+}

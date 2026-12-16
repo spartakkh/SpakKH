@@ -1,0 +1,24 @@
+# Проект «puls» для Container Manager на Synology.
+services:
+  puls:
+    build:
+      context: .
+      args:
+        PUID: ${PUID:-1026}
+        PGID: ${PGID:-100}
+    image: puls:latest
+    container_name: puls
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      PULS_ADD_DIRS: /site
+    ports:
+      - "${PULS_PORT:-8787}:8787"
+    volumes:
+      # Вход в Claude, настройки и история бесед. Не удаляйте, иначе придётся входить заново.
+      - ./data/home:/home/puls
+      # Рабочая папка Пульса: характер (CLAUDE.md), память, его проекты.
+      - ./data/workspace:/workspace
+      # Сайт, которым Пульс управляет.
+      - ${SITE_DIR:-/volume1/web}:/site
