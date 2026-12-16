@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""ask-ai: Пульс спрашивает другие ИИ (ChatGPT, Gemini, DeepSeek, Grok, OpenRouter).
+
+Ключи берутся из .env (переменные окружения). Все сервисы вызываются через
+OpenAI-совместимый API, поэтому внешние библиотеки не нужны.
+
+Примеры:
+  ask-ai --list                         какие сервисы подключены
+  ask-ai --models openai                какие модели доступны
+  ask-ai openai "вопрос"                спросить (модель по умолчанию или самая новая)
+  ask-ai gemini -m gemini-2.5-pro "вопрос"
+  echo "длинный текст" | ask-ai deepseek "сделай краткое изложение"
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+PROVIDERS = {
+    "openai": ("OPENAI_API_KEY", "OPENAI_MODEL", "https://api.openai.com/v1"),
+    "gemini": ("GEMINI_API_KEY", "GEMINI_MODEL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    "deepseek": ("DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "https://api.deepseek.com/v1"),
+    "grok": ("XAI_API_KEY", "XAI_MODEL", "https://api.x.ai/v1"),
+    "openrouter": ("OPENROUTER_API_KEY", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1"),
+}
+ALIASES = {"chatgpt": "openai", "gpt": "openai", "google": "gemini", "xai": "grok"}
+
+
+def request(url, key, body=None, timeout=300):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        method="POST" if data else "GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:500]
+        sys.exit(f"Ошибка {e.code} от сервиса: {detail}")
+    except urllib.error.URLError as e:
+        sys.exit(f"Нет связи с сервисом: {e.reason}")
+
+
+def provider(name):
+    name = ALIASES.get(name.lower(), name.lower())
+    if name not in PROVIDERS:
+        sys.exit(f"Неизвестный сервис «{name}». Есть: {', '.join(PROVIDERS)}")
+    key_var, model_var, base = PROVIDERS[name]
+    key = os.environ.get(key_var, "").strip()
+    if not key:
+        sys.exit(f"Сервис {name} не подключён: в .env нет {key_var}.")
+    base = os.environ.get(f"{name.upper()}_BASE_URL", "").strip() or base
+    return name, key, base, os.environ.get(model_var, "").strip()
+
+
+def models(base, key):
+    data = request(f"{base}/models", key, timeout=30).get("data", [])
+    data.sort(key=lambda m: m.get("created") or 0, reverse=True)
+    return [m.get("id", "").removeprefix("models/") for m in data]
+
+
+def read_stdin():
+    """Текст из конвейера (echo ... | ask-ai). Если на входе ничего нет, не ждём."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return ""
+    import select
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], 0.5)
+    except (OSError, ValueError):
+        return ""
+    return sys.stdin.read().strip() if ready else ""
+
+
+def main():
+    p = argparse.ArgumentParser(description="Спросить другой ИИ")
+    p.add_argument("service", nargs="?", help="openai, gemini, deepseek, grok, openrouter")
+    p.add_argument("question", nargs="*", help="вопрос")
+    p.add_argument("-m", "--model", help="модель")
+    p.add_argument("-s", "--system", help="системная инструкция")
+    p.add_argument("--list", action="store_true", help="какие сервисы подключены")
+    p.add_argument("--models", action="store_true", help="список моделей сервиса")
+    a = p.parse_args()
+
+    if a.list or not a.service:
+        for n, (kv, mv, _) in PROVIDERS.items():
+            on = "подключён" if os.environ.get(kv, "").strip() else "нет ключа"
+            model = os.environ.get(mv, "").strip()
+            print(f"{n:11} {on}{f', модель {model}' if model else ''}")
+        return
+
+    name, key, base, default_model = provider(a.service)
+    if a.models:
+        print("\n".join(models(base, key)[:60]))
+        return
+
+    question = " ".join(a.question).strip()
+    piped = read_stdin()
+    text = "\n\n".join(x for x in (question, piped) if x)
+    if not text:
+        sys.exit("Нет вопроса.")
+
+    model = a.model or default_model
+    if not model:
+        found = models(base, key)
+        if not found:
+            sys.exit("Не удалось узнать модели, укажите -m.")
+        model = found[0]
+
+    messages = []
+    if a.system:
+        messages.append({"role": "system", "content": a.system})
+    messages.append({"role": "user", "content": text})
+    data = request(f"{base}/chat/completions", key, {"model": model, "messages": messages})
+    try:
+        answer = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        sys.exit(f"Странный ответ сервиса: {json.dumps(data)[:500]}")
+    print(f"[{name} / {model}]\n{answer}")
+
+
+if __name__ == "__main__":
+    main()

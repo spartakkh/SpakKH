@@ -1,0 +1,6 @@
+#!/bin/sh
+# Вход в Телеграм-аккаунт-помощник. Запускать из терминала контейнера: tg-login
+if [ "$(id -u)" = "0" ]; then
+  exec setpriv --reuid="${PUID}" --regid="${PGID}" --init-groups env HOME=/home/puls PATH="$PATH" tg-bot login
+fi
+exec tg-bot login

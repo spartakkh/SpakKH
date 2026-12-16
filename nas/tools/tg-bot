@@ -1,0 +1,137 @@
+#!/opt/pyenv/bin/python3
+"""tg-bot: Пульс пишет другим Телеграм-ботам и читает их ответы.
+
+Телеграм не даёт ботам писать ботам, поэтому используется отдельный
+Телеграм-аккаунт-помощник (лучше запасной, не основной). Пульс может писать
+только ботам из списка TG_HELPER_BOTS и только ботам: людям писать нельзя.
+
+  tg-bot login                         вход в аккаунт-помощник (один раз, в терминале)
+  tg-bot list                          разрешённые боты
+  tg-bot ask @SomeBot "сообщение"      отправить и дождаться ответа
+  tg-bot ask @SomeBot "/start" -t 60   ждать ответа до 60 секунд
+"""
+
+import argparse
+import asyncio
+import os
+import sys
+
+SESSION = os.path.join(os.environ.get("HOME", "/home/puls"), ".puls-telegram-helper")
+
+
+def load_env_file():
+    """В терминале контейнера переменных из .env может не быть: читаем файл сами."""
+    path = os.environ.get("PULS_ENV_FILE") or "/run/puls/puls.env"
+    try:
+        text = open(path, encoding="utf-8-sig").read()
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip('"').strip("'")
+        if k and v and not os.environ.get(k):
+            os.environ[k] = v
+
+
+load_env_file()
+
+
+def allowed_bots():
+    raw = os.environ.get("TG_HELPER_BOTS", "")
+    return {b.strip().lstrip("@").lower() for b in raw.split(",") if b.strip()}
+
+
+def client():
+    try:
+        from telethon import TelegramClient
+    except ImportError:
+        sys.exit("Библиотека Telethon не установлена в контейнере.")
+    api_id = os.environ.get("TG_API_ID", "").strip()
+    api_hash = os.environ.get("TG_API_HASH", "").strip()
+    if not api_id.isdigit() or not api_hash:
+        sys.exit("Нет TG_API_ID и TG_API_HASH в .env (их выдаёт my.telegram.org).")
+    return TelegramClient(SESSION, int(api_id), api_hash)
+
+
+async def login():
+    c = client()
+    await c.start()
+    me = await c.get_me()
+    print(f"Вход выполнен: {me.first_name} (@{me.username}). Сессия сохранена.")
+    await c.disconnect()
+
+
+def render(msg):
+    parts = []
+    if msg.text:
+        parts.append(msg.text)
+    elif msg.media:
+        parts.append(f"[вложение: {type(msg.media).__name__}]")
+    if msg.buttons:
+        labels = [b.text for row in msg.buttons for b in row]
+        parts.append("Кнопки: " + " | ".join(labels))
+    return "\n".join(parts) or "[пустое сообщение]"
+
+
+async def ask(bot, text, timeout, quiet):
+    name = bot.lstrip("@").lower()
+    if name not in allowed_bots():
+        sys.exit(f"@{name} нет в списке TG_HELPER_BOTS. Добавьте его в .env, если доверяете.")
+    c = client()
+    await c.connect()
+    if not await c.is_user_authorized():
+        sys.exit("Аккаунт-помощник не подключён. Выполните в терминале контейнера: tg-login")
+    entity = await c.get_entity(name)
+    if not getattr(entity, "bot", False):
+        sys.exit(f"@{name} не бот. Писать людям Пульсу запрещено.")
+    sent = await c.send_message(entity, text)
+
+    replies, waited, last_new = [], 0.0, None
+    step = 1.0
+    while waited < timeout:
+        await asyncio.sleep(step)
+        waited += step
+        msgs = await c.get_messages(entity, min_id=sent.id, limit=20)
+        fresh = [m for m in reversed(msgs) if not m.out and m.id not in {r.id for r in replies}]
+        if fresh:
+            replies.extend(fresh)
+            last_new = waited
+        if replies and last_new is not None and waited - last_new >= quiet:
+            break
+    await c.disconnect()
+
+    if not replies:
+        print(f"@{name} не ответил за {timeout} с.")
+        return
+    for m in replies:
+        print(f"[@{name}]\n{render(m)}\n")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Общение с другими Телеграм-ботами")
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("login")
+    sub.add_parser("list")
+    a = sub.add_parser("ask")
+    a.add_argument("bot")
+    a.add_argument("text", nargs="+")
+    a.add_argument("-t", "--timeout", type=float, default=45)
+    a.add_argument("-q", "--quiet", type=float, default=4, help="сколько секунд тишины считать концом ответа")
+    args = p.parse_args()
+
+    if args.cmd == "login":
+        asyncio.run(login())
+    elif args.cmd == "list":
+        bots = sorted(allowed_bots())
+        print("\n".join("@" + b for b in bots) if bots else "Список TG_HELPER_BOTS пуст.")
+    elif args.cmd == "ask":
+        asyncio.run(ask(args.bot, " ".join(args.text), args.timeout, args.quiet))
+    else:
+        p.print_help()
+
+
+if __name__ == "__main__":
+    main()
