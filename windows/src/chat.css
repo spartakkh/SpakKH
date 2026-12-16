@@ -100,3 +100,15 @@ textarea:focus { border-color: var(--accent); }
 .settings-foot { display: flex; flex-direction: column; gap: 6px; }
 textarea::-webkit-scrollbar { width: 0; }
 .settings .settings-head button { background: none; border: 0; padding: 4px 8px; }
+
+.msg-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.msg-actions button { background: #1a2236; border: 1px solid #2a3654; color: var(--muted); border-radius: 6px; padding: 2px 8px; font-size: 12px; }
+.msg-actions button:hover { color: var(--text); border-color: var(--accent); }
+.msg-actions button.skin { color: #d8c8ff; border-color: #5a46a8; }
+.msg.bot .msg-actions { opacity: 0; transition: opacity .15s; }
+.msg.bot:hover .msg-actions, .msg.bot .msg-actions.always { opacity: 1; }
+.drop { position: absolute; inset: 45px 8px 70px 8px; border: 2px dashed var(--accent); border-radius: 14px; background: rgba(11,15,26,.85); display: flex; align-items: center; justify-content: center; color: var(--accent); font-size: 15px; pointer-events: none; }
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.settings input[type=range] { width: 100%; accent-color: var(--accent); }
+.msg { animation: appear .18s ease-out; }
+@keyframes appear { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }

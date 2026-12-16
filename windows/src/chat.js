@@ -30,12 +30,57 @@ function remember(role, text) {
 function add(role, text, { store = true } = {}) {
   const el = document.createElement('div');
   el.className = 'msg ' + role;
-  if (role === 'bot') el.innerHTML = md.render(text);
-  else el.textContent = text;
+  if (role === 'bot') {
+    el.innerHTML = md.render(text);
+    decorate(el, text);
+  } else el.textContent = text;
   log.appendChild(el);
   scroll();
   if (store && role !== 'info') remember(role, text);
   return el;
+}
+
+// Кнопки под ответом: копировать и, если Пульс прислал вариант аномалии, добавить его.
+function decorate(el, text) {
+  if (!text || !text.trim()) return;
+  const bar = document.createElement('div');
+  bar.className = 'msg-actions';
+  const copy = document.createElement('button');
+  copy.textContent = 'Копировать';
+  copy.onclick = async () => {
+    await navigator.clipboard.writeText(text);
+    copy.textContent = 'Скопировано ✓';
+    setTimeout(() => (copy.textContent = 'Копировать'), 1500);
+  };
+  bar.appendChild(copy);
+  for (const skin of findSkins(text)) {
+    const b = document.createElement('button');
+    b.className = 'skin';
+    b.textContent = `✨ Добавить аномалию «${skin.name || 'новая'}»`;
+    b.onclick = async () => {
+      const r = await puls.addSkin(skin);
+      b.textContent = `✓ «${r.name}» включена`;
+      b.disabled = true;
+    };
+    bar.appendChild(b);
+    bar.classList.add('always');
+  }
+  el.appendChild(bar);
+}
+
+function findSkins(text) {
+  const out = [];
+  const re = /```(?:json)?\s*([\s\S]*?)```/g;
+  let m;
+  while ((m = re.exec(text))) {
+    try {
+      const obj = JSON.parse(m[1]);
+      if (obj && obj.pulsSkin) out.push(obj);
+    } catch {
+      /* не JSON */
+    }
+  }
+  return out;
 }
 
 function scroll() {
@@ -95,6 +140,7 @@ function closeCurrent() {
   if (!current) return;
   current.el.classList.remove('cursor');
   current.el.innerHTML = md.render(current.text);
+  decorate(current.el, current.text);
   if (current.text.trim()) remember('bot', current.text);
   else current.el.remove();
   current = null;
@@ -155,6 +201,53 @@ $('btnNew').onclick = async () => {
 };
 $('btnClose').onclick = () => puls.hide();
 $('btnMin').onclick = () => puls.minimize();
+
+puls.onPrefill((p) => {
+  closeSettings();
+  if (p.info) return add('info', p.info, { store: false });
+  if (p.send) return send(p.text);
+  input.value = p.text || '';
+  autosize();
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+});
+
+// ---------- перетаскивание файлов ----------
+
+const TEXT_EXT = /\.(txt|md|csv|tsv|json|xml|html?|css|js|ts|py|php|sql|log|ini|conf|ya?ml|env|sh|bat|ps1|dxf|scr|lsp)$/i;
+let dragDepth = 0;
+document.addEventListener('dragenter', (e) => {
+  if (!e.dataTransfer || ![...e.dataTransfer.types].includes('Files')) return;
+  dragDepth++;
+  $('dropZone').classList.remove('hidden');
+});
+document.addEventListener('dragleave', () => {
+  if (--dragDepth <= 0) {
+    dragDepth = 0;
+    $('dropZone').classList.add('hidden');
+  }
+});
+document.addEventListener('dragover', (e) => e.preventDefault());
+document.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  $('dropZone').classList.add('hidden');
+  const parts = [];
+  for (const f of e.dataTransfer.files) {
+    const isText = TEXT_EXT.test(f.name) || f.type.startsWith('text/');
+    if (isText && f.size <= 300 * 1024) {
+      const body = await f.text();
+      parts.push(`Файл ${f.name}:\n\`\`\`\n${body}\n\`\`\``);
+    } else {
+      add('info', `${f.name}: передать можно только текстовые файлы до 300 КБ. Большие файлы и DWG положите в папку на NAS и назовите Пульсу путь.`, { store: false });
+    }
+  }
+  if (parts.length) {
+    input.value = (input.value ? input.value + '\n\n' : '') + parts.join('\n\n');
+    autosize();
+    input.focus();
+  }
+});
 
 puls.onFocus((opts) => {
   if (opts && opts.settings) openSettings();
@@ -331,12 +424,24 @@ function speak(text) {
   if (!plain || !window.speechSynthesis) return;
   const ru = /[а-яё]/i.test(plain);
   const voices = speechSynthesis.getVoices();
-  const voice = voices.find((v) => v.lang.toLowerCase().startsWith(ru ? 'ru' : 'en'));
+  const chosen = settings.ttsVoice && voices.find((v) => v.name === settings.ttsVoice);
+  const voice = chosen || voices.find((v) => v.lang.toLowerCase().startsWith(ru ? 'ru' : 'en'));
   const u = new SpeechSynthesisUtterance(plain.slice(0, 3000));
   if (voice) u.voice = voice;
-  u.lang = ru ? 'ru-RU' : 'en-US';
-  u.onstart = () => puls.voiceState('speaking');
-  u.onend = u.onerror = () => puls.voiceState('idle');
+  u.lang = voice ? voice.lang : ru ? 'ru-RU' : 'en-US';
+  u.rate = Number(settings.ttsRate) || 1;
+  let wobble = null;
+  u.onstart = () => {
+    puls.voiceState('speaking');
+    // шар «говорит»: пульсирует в такт речи
+    wobble = setInterval(() => puls.voiceLevel(0.25 + Math.random() * 0.45), 90);
+  };
+  u.onboundary = () => puls.voiceLevel(0.8);
+  u.onend = u.onerror = () => {
+    clearInterval(wobble);
+    puls.voiceLevel(0);
+    puls.voiceState('idle');
+  };
   speechSynthesis.cancel();
   speechSynthesis.speak(u);
 }
@@ -369,6 +474,23 @@ async function loadSettings() {
   $('sHotkey').value = settings.hotkey;
   $('sVoiceHotkey').value = settings.voiceHotkey;
   $('version').textContent = 'Версия программы ' + settings.version;
+  $('sNotify').checked = settings.notify;
+  $('sOrbSize').value = settings.orbSize;
+  $('sOrbSizeVal').textContent = settings.orbSize + ' px';
+  $('sRate').value = settings.ttsRate;
+  $('sRateVal').textContent = Number(settings.ttsRate).toFixed(1) + '×';
+  fillVoices();
+  const sk = await puls.listSkins();
+  skinPrompt = sk.prompt;
+  const sel = $('sSkin');
+  sel.innerHTML = '';
+  for (const s of sk.list) {
+    const o = document.createElement('option');
+    o.value = s.id;
+    o.textContent = s.custom ? `${s.name} (своя)` : s.name;
+    sel.appendChild(o);
+  }
+  sel.value = sk.current;
 }
 
 function openSettings() {
@@ -384,6 +506,38 @@ function closeSettings() {
 for (const r of document.querySelectorAll('input[name=access]')) {
   r.addEventListener('change', () => $('serviceFields').classList.toggle('hidden', r.value !== 'service' || !r.checked));
 }
+
+let skinPrompt = '';
+function fillVoices() {
+  const sel = $('sVoice');
+  const voices = window.speechSynthesis ? speechSynthesis.getVoices() : [];
+  sel.innerHTML = '<option value="">Выбирать сам (русский или английский)</option>';
+  for (const v of voices.filter((v) => /^(ru|en)/i.test(v.lang))) {
+    const o = document.createElement('option');
+    o.value = v.name;
+    o.textContent = `${v.name} (${v.lang})`;
+    sel.appendChild(o);
+  }
+  sel.value = settings.ttsVoice || '';
+}
+if (window.speechSynthesis) speechSynthesis.onvoiceschanged = fillVoices;
+
+$('sSkin').addEventListener('change', () => puls.selectSkin($('sSkin').value));
+$('sOrbSize').addEventListener('input', () => {
+  $('sOrbSizeVal').textContent = $('sOrbSize').value + ' px';
+});
+$('sOrbSize').addEventListener('input', () => puls.orbSetSize(Number($('sOrbSize').value)));
+$('sRate').addEventListener('input', () => {
+  $('sRateVal').textContent = Number($('sRate').value).toFixed(1) + '×';
+});
+$('btnSkinDir').onclick = () => puls.openSkinsDir();
+$('btnSkinNew').onclick = () => {
+  closeSettings();
+  input.value = skinPrompt;
+  autosize();
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+};
 
 $('btnSettings').onclick = () => ($('settings').classList.contains('hidden') ? openSettings() : closeSettings());
 $('btnSettingsClose').onclick = closeSettings;
@@ -407,6 +561,10 @@ $('btnSave').onclick = async () => {
     autostart: $('sAutostart').checked,
     hotkey: $('sHotkey').value.trim(),
     voiceHotkey: $('sVoiceHotkey').value.trim(),
+    notify: $('sNotify').checked,
+    orbSize: Number($('sOrbSize').value),
+    ttsVoice: $('sVoice').value,
+    ttsRate: Number($('sRate').value),
   });
   await loadSettings();
   const msgs = {

@@ -17,7 +17,11 @@ const DEFAULTS = {
   sessionId: null,
   orbVisible: true,
   orbPos: null,
-  orbSize: 160,
+  orbSize: 200,
+  notify: true,
+  skin: 'plasma',
+  ttsVoice: '',
+  ttsRate: 1,
   voiceModel: 'small',  // base | small | medium
   voiceLang: 'auto',    // auto | ru | en
   voiceAutoSend: true,

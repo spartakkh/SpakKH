@@ -5,9 +5,11 @@
 const path = require('node:path');
 const {
   app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, shell, nativeImage, session, dialog,
+  clipboard, Notification,
 } = require('electron');
 const config = require('./config');
 const api = require('./api');
+const skins = require('./skins');
 
 const ASSETS = path.join(__dirname, '..', 'assets');
 const IS_DEV = process.argv.includes('--dev');
@@ -24,6 +26,11 @@ const state = {
   lastError: '',
 };
 let chatAbort = null;
+let currentSkin = null;
+
+function sendSkin(skin) {
+  if (orbWin && !orbWin.isDestroyed()) orbWin.webContents.send('orb:skin', skin);
+}
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -36,6 +43,7 @@ app.setAppUserModelId('com.spakkh.puls');
 
 function start() {
   config.load();
+  currentSkin = skins.get(config.get('skin'));
   Menu.setApplicationMenu(null);
 
   // Микрофон разрешаем только нашим собственным окнам.
@@ -78,7 +86,7 @@ function guardNavigation(win) {
 }
 
 function createOrb() {
-  const size = config.get('orbSize') || 160;
+  const size = clampSize(config.get('orbSize'));
   const area = screen.getPrimaryDisplay().workArea;
   let pos = config.get('orbPos');
   if (!pos || !screen.getAllDisplays().some((d) => inside(d.workArea, pos.x + size / 2, pos.y + size / 2))) {
@@ -117,6 +125,20 @@ function createOrb() {
       setOrbVisible(false);
     }
   });
+}
+
+function clampSize(v) {
+  return Math.round(Math.min(480, Math.max(100, Number(v) || 200)));
+}
+
+// Меняет размер сферы, сохраняя её центр на месте.
+function resizeOrb(size) {
+  size = clampSize(size);
+  const b = orbWin.getBounds();
+  const cx = b.x + b.width / 2;
+  const cy = b.y + b.height / 2;
+  orbWin.setBounds({ x: Math.round(cx - size / 2), y: Math.round(cy - size / 2), width: size, height: size });
+  config.set({ orbSize: size, orbPos: { x: Math.round(cx - size / 2), y: Math.round(cy - size / 2) } });
 }
 
 function inside(r, x, y) {
@@ -208,6 +230,7 @@ function rebuildTrayMenu() {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: `Открыть чат (${hk})`, click: () => showChat() },
     { label: 'Сказать голосом', click: () => startVoice() },
+    { label: 'Текст из буфера обмена', submenu: clipboardMenu() },
     { type: 'separator' },
     { label: 'Показывать сферу', type: 'checkbox', checked: config.get('orbVisible'), click: (m) => setOrbVisible(m.checked) },
     { label: 'Запускать вместе с Windows', type: 'checkbox', checked: config.get('autostart'), click: (m) => { config.set({ autostart: m.checked }); applyAutostart(); } },
@@ -215,6 +238,37 @@ function rebuildTrayMenu() {
     { type: 'separator' },
     { label: 'Выйти из Пульса', click: () => { quitting = true; app.quit(); } },
   ]));
+}
+
+const CLIP_ACTIONS = [
+  { label: 'Объяснить', prompt: 'Объясни простыми словами:' },
+  { label: 'Перевести (русский ↔ английский)', prompt: 'Переведи на русский, а если текст уже на русском, то на английский:' },
+  { label: 'Исправить ошибки', prompt: 'Исправь ошибки и улучши стиль, верни готовый текст:' },
+  { label: 'Кратко пересказать', prompt: 'Кратко перескажи главное:' },
+  { label: 'Ответить на письмо', prompt: 'Составь вежливый ответ на это сообщение:' },
+];
+
+function clipboardMenu() {
+  return CLIP_ACTIONS.map((a) => ({ label: a.label, click: () => askAboutClipboard(a.prompt) }));
+}
+
+function askAboutClipboard(prompt) {
+  const text = clipboard.readText().trim();
+  showChat();
+  if (!text) {
+    chatWin.webContents.send('chat:prefill', { info: 'В буфере обмена нет текста. Скопируйте текст (Ctrl+C) и попробуйте снова.' });
+    return;
+  }
+  chatWin.webContents.send('chat:prefill', { text: `${prompt}\n\n${text.slice(0, 20000)}`, send: true });
+}
+
+function notifyReply(text) {
+  if (!config.get('notify') || !Notification.isSupported()) return;
+  if (chatWin.isVisible() && chatWin.isFocused()) return;
+  const body = String(text || '').replace(/[`*#>_]/g, '').replace(/\s+/g, ' ').trim().slice(0, 180) || 'Ответ готов';
+  const n = new Notification({ title: 'Пульс ответил', body, icon: path.join(ASSETS, 'icon.png'), silent: false });
+  n.on('click', () => showChat());
+  n.show();
 }
 
 function applyAutostart() {
@@ -264,7 +318,7 @@ function orbMode() {
 }
 
 function pushState() {
-  const payload = { mode: orbMode(), ...state };
+  const payload = { mode: orbMode(), ...state, skin: currentSkin };
   for (const w of [orbWin, chatWin]) {
     if (w && !w.isDestroyed()) w.webContents.send('state', payload);
   }
@@ -328,6 +382,7 @@ ipcMain.handle('settings:set', async (e, patch) => {
   const problems = registerHotkeys();
   applyAutostart();
   if ('orbVisible' in clean) setOrbVisible(Boolean(clean.orbVisible));
+  if ('orbSize' in clean) resizeOrb(clean.orbSize);
   let result = await checkConnection();
   if (result.conn === 'login' && config.get('accessMode') === 'login') {
     if (await api.login(chatWin)) result = await checkConnection();
@@ -336,7 +391,31 @@ ipcMain.handle('settings:set', async (e, patch) => {
 });
 
 ipcMain.handle('conn:check', () => checkConnection());
-ipcMain.handle('state:get', () => ({ mode: orbMode(), ...state }));
+ipcMain.handle('state:get', () => ({ mode: orbMode(), ...state, skin: currentSkin }));
+
+ipcMain.handle('skins:list', () => ({ list: skins.list(), current: config.get('skin'), prompt: skins.PROMPT }));
+ipcMain.handle('skins:select', (e, id) => {
+  currentSkin = skins.get(id);
+  config.set({ skin: currentSkin.id });
+  sendSkin(currentSkin);
+  return currentSkin.id;
+});
+ipcMain.handle('skins:preview', (e, id) => {
+  sendSkin(skins.get(id));
+  return true;
+});
+ipcMain.handle('skins:add', (e, raw) => {
+  const id = skins.add(raw);
+  currentSkin = skins.get(id);
+  config.set({ skin: currentSkin.id });
+  sendSkin(currentSkin);
+  if (orbWin && !orbWin.isVisible()) setOrbVisible(true);
+  return { id, name: currentSkin.name };
+});
+ipcMain.handle('skins:openDir', () => {
+  require('node:fs').mkdirSync(skins.dir(), { recursive: true });
+  return shell.openPath(skins.dir());
+});
 
 ipcMain.handle('access:login', async () => {
   await api.logoutAccess();
@@ -351,6 +430,7 @@ ipcMain.handle('chat:send', async (e, message) => {
   pushState();
   const send = (ev) => {
     if (ev.type === 'session' || (ev.type === 'done' && ev.session_id)) config.set({ sessionId: ev.session_id });
+    if (ev.type === 'done') notifyReply(ev.reply);
     if (!chatWin.isDestroyed()) chatWin.webContents.send('chat:event', ev);
   };
   const attempt = async () => {
@@ -427,6 +507,13 @@ ipcMain.on('orb:menu', () => {
   Menu.buildFromTemplate([
     { label: 'Открыть чат', click: () => showChat() },
     { label: 'Сказать голосом', click: () => startVoice() },
+    { label: 'Текст из буфера обмена', submenu: clipboardMenu() },
+    { label: 'Размер сферы', submenu: [
+      { label: 'Маленькая', click: () => resizeOrb(130) },
+      { label: 'Средняя', click: () => resizeOrb(200) },
+      { label: 'Большая', click: () => resizeOrb(300) },
+      { label: 'Огромная', click: () => resizeOrb(420) },
+    ] },
     { label: 'Настройки', click: () => showChat({ settings: true }) },
     { type: 'separator' },
     { label: 'Спрятать сферу', click: () => setOrbVisible(false) },
@@ -442,6 +529,12 @@ ipcMain.on('orb:drag', (e, { dx, dy }) => {
 ipcMain.on('orb:dragend', () => {
   const [x, y] = orbWin.getPosition();
   config.set({ orbPos: { x, y } });
+});
+
+ipcMain.on('orb:size', (e, size) => resizeOrb(size));
+
+ipcMain.on('orb:resize', (e, factor) => {
+  resizeOrb(orbWin.getBounds().width * Number(factor || 1));
 });
 
 ipcMain.on('orb:ignore', (e, ignore) => {

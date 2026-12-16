@@ -20,12 +20,13 @@
 <div id="banner" class="banner hidden"></div>
 
 <main id="log"></main>
+<div id="dropZone" class="drop hidden">Отпустите файл: текст попадёт в сообщение</div>
 
 <footer>
   <div id="voiceInfo" class="voice-info hidden"></div>
   <div class="composer">
     <button id="btnMic" class="round" title="Сказать голосом (Ctrl+Shift+Пробел)">🎤</button>
-    <textarea id="input" rows="1" placeholder="Напишите Пульсу…  Enter — отправить"></textarea>
+    <textarea id="input" rows="1" placeholder="Напишите Пульсу… Enter: отправить. Можно перетащить файл."></textarea>
     <button id="btnSend" class="round primary" title="Отправить">➤</button>
   </div>
 </footer>
@@ -36,6 +37,21 @@
     <button id="btnSettingsClose" title="Закрыть">✕</button>
   </div>
   <div class="settings-body">
+    <fieldset>
+      <legend>Аномалия</legend>
+      <label>Вид
+        <select id="sSkin"></select>
+      </label>
+      <label>Размер: <span id="sOrbSizeVal"></span>
+        <input id="sOrbSize" type="range" min="100" max="480" step="10">
+        <small>Ещё можно крутить колесо мыши с зажатым Ctrl прямо над шаром.</small>
+      </label>
+      <div class="btn-row">
+        <button id="btnSkinNew" type="button">✨ Придумать новую с Пульсом</button>
+        <button id="btnSkinDir" type="button">Папка своих вариантов</button>
+      </div>
+    </fieldset>
+
     <label>Адрес Пульса
       <input id="sUrl" type="url" placeholder="https://puls.pulsfin.com">
       <small>Из дома можно указать адрес NAS напрямую, например http://192.168.1.10:8787</small>
@@ -75,12 +91,19 @@
       </label>
       <label class="row"><input id="sAutoSend" type="checkbox"> Отправлять сразу после распознавания</label>
       <label class="row"><input id="sSpeak" type="checkbox"> Озвучивать ответы Пульса</label>
+      <label>Голос озвучки
+        <select id="sVoice"><option value="">Выбирать сам (русский или английский)</option></select>
+      </label>
+      <label>Скорость речи: <span id="sRateVal"></span>
+        <input id="sRate" type="range" min="0.6" max="1.6" step="0.1">
+      </label>
     </fieldset>
 
     <fieldset>
       <legend>Программа</legend>
       <label class="row"><input id="sOrb" type="checkbox"> Показывать сферу на рабочем столе</label>
       <label class="row"><input id="sAutostart" type="checkbox"> Запускать вместе с Windows</label>
+      <label class="row"><input id="sNotify" type="checkbox"> Уведомление Windows, когда Пульс ответил, а окно спрятано</label>
       <label>Открыть чат <input id="sHotkey" type="text"></label>
       <label>Сказать голосом <input id="sVoiceHotkey" type="text"></label>
     </fieldset>
