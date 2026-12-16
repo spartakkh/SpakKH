@@ -6,18 +6,28 @@ ARG BASE_IMAGE=node:22-bookworm-slim
 # --- Сборка LibreDWG (чтение и запись DWG). Если не соберётся, Пульс всё равно
 # --- соберётся, просто без DWG: работа с DXF останется.
 FROM ${BASE_IMAGE} AS libredwg
-ARG LIBREDWG_VERSION=0.15
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl xz-utils build-essential \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils build-essential pkg-config python3 texinfo \
  && rm -rf /var/lib/apt/lists/*
-RUN mkdir -p /opt/libredwg/bin && cd /tmp \
- && ( curl -fsSL -o libredwg.tar.xz \
-        "https://github.com/LibreDWG/libredwg/releases/download/${LIBREDWG_VERSION}/libredwg-${LIBREDWG_VERSION}.tar.xz" \
-      && tar xf libredwg.tar.xz && cd libredwg-${LIBREDWG_VERSION} \
-      && ./configure --prefix=/opt/libredwg --disable-shared --disable-bindings \
-      && make -j2 && make install \
-    ) > /tmp/libredwg-build.log 2>&1 \
- || (echo "LibreDWG не собрался, DWG будет недоступен"; tail -30 /tmp/libredwg-build.log)
+# Пробуем несколько версий по очереди. Журнал сборки остаётся в образе:
+# /opt/libredwg/build.log, его можно попросить Пульса прочитать.
+RUN mkdir -p /opt/libredwg/bin; cd /tmp; ok=""; \
+    for v in 0.15 0.13.3; do \
+      echo "=== LibreDWG $v ===" >> /opt/libredwg/build.log; \
+      rm -rf src && mkdir src && cd src && \
+      curl -fsSL --retry 3 -o l.tar.xz \
+        "https://github.com/LibreDWG/libredwg/releases/download/$v/libredwg-$v.tar.xz" \
+        >> /opt/libredwg/build.log 2>&1 && \
+      tar xf l.tar.xz >> /opt/libredwg/build.log 2>&1 && cd libredwg-$v && \
+      ./configure --prefix=/opt/libredwg --disable-shared --disable-bindings \
+        --disable-docs --disable-werror >> /opt/libredwg/build.log 2>&1 && \
+      make -j2 >> /opt/libredwg/build.log 2>&1 && \
+      make install >> /opt/libredwg/build.log 2>&1 && ok=$v; \
+      cd /tmp; [ -n "$ok" ] && break; \
+    done; \
+    if [ -n "$ok" ]; then echo "LibreDWG $ok собран"; \
+    else echo "LibreDWG не собрался, DWG будет недоступен:"; tail -40 /opt/libredwg/build.log; fi
 
 FROM ${BASE_IMAGE}
 
