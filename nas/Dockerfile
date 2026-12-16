@@ -40,8 +40,8 @@ RUN apt-get update \
 
 # Чертежи: ezdxf (DXF: чтение, правка, создание) и matplotlib (картинки и PDF из чертежей).
 RUN python3 -m venv /opt/pyenv \
- && /opt/pyenv/bin/pip install --no-cache-dir ezdxf matplotlib \
- || echo "Не удалось поставить ezdxf, работа с DXF будет недоступна"
+ && /opt/pyenv/bin/pip install --no-cache-dir ezdxf matplotlib telethon \
+ || echo "Не удалось поставить библиотеки Python (ezdxf, telethon)"
 ENV PATH=/opt/pyenv/bin:/opt/libredwg/bin:$PATH
 COPY --from=libredwg /opt/libredwg /opt/libredwg
 # Ссылки в /usr/local/bin: команды DWG видны из любой оболочки, даже если PATH сброшен.
@@ -66,7 +66,8 @@ COPY server /opt/puls/server
 COPY template /opt/puls/template
 COPY entrypoint.sh /opt/puls/entrypoint.sh
 COPY puls-login /usr/local/bin/puls-login
-RUN chmod +x /opt/puls/entrypoint.sh /usr/local/bin/puls-login
+COPY tools/ /usr/local/bin/
+RUN chmod +x /opt/puls/entrypoint.sh /usr/local/bin/puls-login /usr/local/bin/ask-ai /usr/local/bin/tg-bot /usr/local/bin/tg-login
 
 ENV HOME=/home/puls \
     PUID=${PUID} \

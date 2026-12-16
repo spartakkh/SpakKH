@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { createTelegramBot } = require('./telegram');
 
-const VERSION = '0.5.2';
+const VERSION = '0.6.0';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
