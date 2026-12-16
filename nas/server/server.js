@@ -18,6 +18,7 @@ const VERSION = '0.3.0';
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
 // которые добавляют некоторые редакторы.
 const ENV_FILE = process.env.PULS_ENV_FILE || '/opt/puls/config/puls.env';
+let envFileError = '';
 const envFromFile = loadEnvFile(ENV_FILE);
 for (const [k, v] of Object.entries(envFromFile)) {
   if (v !== '') process.env[k] = v;
@@ -27,7 +28,8 @@ function loadEnvFile(file) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8');
-  } catch {
+  } catch (err) {
+    envFileError = err.code === 'EACCES' ? 'нет прав на чтение' : 'не найден';
     return {};
   }
   const out = {};
@@ -381,7 +383,7 @@ server.listen(config.port, config.host, () => {
   log(
     Object.keys(envFromFile).length
       ? `настройки прочитаны из ${ENV_FILE}, пароль: ${config.token.length} символов`
-      : `файл ${ENV_FILE} не найден, настройки взяты из окружения контейнера`
+      : `файл ${ENV_FILE}: ${envFileError || 'пустой'}, настройки взяты из окружения контейнера`
   );
 });
 
