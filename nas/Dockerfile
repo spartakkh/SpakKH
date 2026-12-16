@@ -44,6 +44,8 @@ RUN python3 -m venv /opt/pyenv \
  || echo "Не удалось поставить ezdxf, работа с DXF будет недоступна"
 ENV PATH=/opt/pyenv/bin:/opt/libredwg/bin:$PATH
 COPY --from=libredwg /opt/libredwg /opt/libredwg
+# Ссылки в /usr/local/bin: команды DWG видны из любой оболочки, даже если PATH сброшен.
+RUN for f in /opt/libredwg/bin/*; do [ -f "$f" ] && ln -sf "$f" /usr/local/bin/; done; true
 
 # Claude Code. Версия обновляется пересборкой контейнера.
 ARG CLAUDE_CODE_VERSION=stable

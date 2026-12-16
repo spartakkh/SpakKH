@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { createTelegramBot } = require('./telegram');
 
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -149,7 +149,9 @@ function detectTools() {
       return '';
     }
   };
-  const dwg = has('dwg2dxf', ['--version']);
+  // Наличие проверяем по файлу: у dwg2dxf --version код выхода не всегда 0.
+  const dwgBin = ['/usr/local/bin/dwg2dxf', '/opt/libredwg/bin/dwg2dxf'].find((f) => fs.existsSync(f));
+  const dwg = dwgBin ? has('sh', ['-c', `${dwgBin} --version 2>&1 || true`]) || dwgBin : '';
   const ezdxf = has('python3', ['-c', 'import ezdxf; print(ezdxf.__version__)']);
   return [
     `Версия Пульса: ${VERSION}.`,
