@@ -35,7 +35,7 @@ ENV HOME=/home/puls \
     PULS_WORKDIR=/workspace \
     PORT=8787 \
     DISABLE_AUTOUPDATER=1 \
-    TZ=Europe/Moscow
+    TZ=Asia/Almaty
 
 WORKDIR /workspace
 EXPOSE 8787
