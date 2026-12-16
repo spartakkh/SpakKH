@@ -2,6 +2,23 @@
 # Базовый образ можно брать с зеркала, если Docker Hub медленный или недоступен:
 # в .env задайте BASE_IMAGE=mirror.gcr.io/library/node:22-bookworm-slim
 ARG BASE_IMAGE=node:22-bookworm-slim
+
+# --- Сборка LibreDWG (чтение и запись DWG). Если не соберётся, Пульс всё равно
+# --- соберётся, просто без DWG: работа с DXF останется.
+FROM ${BASE_IMAGE} AS libredwg
+ARG LIBREDWG_VERSION=0.15
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl xz-utils build-essential \
+ && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /opt/libredwg/bin && cd /tmp \
+ && ( curl -fsSL -o libredwg.tar.xz \
+        "https://github.com/LibreDWG/libredwg/releases/download/${LIBREDWG_VERSION}/libredwg-${LIBREDWG_VERSION}.tar.xz" \
+      && tar xf libredwg.tar.xz && cd libredwg-${LIBREDWG_VERSION} \
+      && ./configure --prefix=/opt/libredwg --disable-shared --disable-bindings \
+      && make -j2 && make install \
+    ) > /tmp/libredwg-build.log 2>&1 \
+ || (echo "LibreDWG не собрался, DWG будет недоступен"; tail -30 /tmp/libredwg-build.log)
+
 FROM ${BASE_IMAGE}
 
 # Инструменты, которые пригодятся Пульсу для работы: git, python, curl, поиск по файлам.
@@ -10,6 +27,13 @@ RUN apt-get update \
       ca-certificates git curl wget jq ripgrep python3 python3-pip python3-venv \
       openssh-client procps less nano unzip tzdata \
  && rm -rf /var/lib/apt/lists/*
+
+# Чертежи: ezdxf (DXF: чтение, правка, создание) и matplotlib (картинки и PDF из чертежей).
+RUN python3 -m venv /opt/pyenv \
+ && /opt/pyenv/bin/pip install --no-cache-dir ezdxf matplotlib \
+ || echo "Не удалось поставить ezdxf, работа с DXF будет недоступна"
+ENV PATH=/opt/pyenv/bin:/opt/libredwg/bin:$PATH
+COPY --from=libredwg /opt/libredwg /opt/libredwg
 
 # Claude Code. Версия обновляется пересборкой контейнера.
 ARG CLAUDE_CODE_VERSION=stable
