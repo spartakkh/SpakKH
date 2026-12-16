@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { createTelegramBot } = require('./telegram');
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -127,6 +127,14 @@ function readBody(req) {
   });
 }
 
+const RULES_FILE = process.env.PULS_RULES_FILE || '/opt/puls/template/RULES.md';
+let rulesText = '';
+try {
+  rulesText = fs.readFileSync(RULES_FILE, 'utf8').trim();
+} catch {
+  rulesText = '';
+}
+
 function buildArgs(sessionId) {
   const args = [
     '-p',
@@ -135,6 +143,7 @@ function buildArgs(sessionId) {
     '--include-partial-messages',
     '--permission-mode', config.permissionMode,
   ];
+  if (rulesText) args.push('--append-system-prompt', rulesText);
   if (config.model) args.push('--model', config.model);
   if (sessionId) args.push('--resume', sessionId);
   for (const dir of config.addDirs) args.push('--add-dir', dir);

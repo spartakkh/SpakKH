@@ -20,7 +20,15 @@ if [ "$(id -u)" = "0" ]; then
   else
     echo "[puls] Файл .env не подключён в контейнер (нет /opt/puls/config/puls.env)" >&2
   fi
-  exec setpriv --reuid="${PUID}" --regid="${PGID}" --init-groups "$0" "$@"
+  # Доп. группы: на Synology доступ к общим папкам часто выдан группе administrators (101)
+  # или users (100). Без них Пульс видит папки как d--------- и не может их открыть.
+  GROUPS_LIST="${PGID}"
+  for g in $(echo "${PULS_EXTRA_GROUPS:-101,100}" | tr ',' ' '); do
+    case "$g" in ''|*[!0-9]*) continue;; esac
+    GROUPS_LIST="${GROUPS_LIST},${g}"
+  done
+  echo "[puls] запуск от пользователя ${PUID}, группы: ${GROUPS_LIST}" >&2
+  exec setpriv --reuid="${PUID}" --regid="${PGID}" --groups="${GROUPS_LIST}" "$0" "$@"
 fi
 
 # При первом запуске кладём в рабочую папку «характер» Пульса.
