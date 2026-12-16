@@ -1,4 +1,4 @@
-# Проект «puls» для Container Manager на Synology.
+# Проект «puls-core» для Container Manager на Synology.
 services:
   puls:
     build:
@@ -6,8 +6,8 @@ services:
       args:
         PUID: ${PUID:-1026}
         PGID: ${PGID:-100}
-    image: puls:latest
-    container_name: puls
+    image: puls-core:latest
+    container_name: puls-core
     restart: unless-stopped
     init: true
     # NAS с 8 ГБ памяти: ограничиваем Пульса, чтобы сайту и DSM всегда хватало.

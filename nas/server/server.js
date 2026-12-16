@@ -10,8 +10,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
+const { createTelegramBot } = require('./telegram');
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 const config = {
   port: Number(process.env.PORT || 8787),
@@ -346,9 +347,31 @@ server.listen(config.port, config.host, () => {
   log(`Пульс ${VERSION} слушает http://${config.host}:${config.port}, рабочая папка ${config.workdir}`);
 });
 
+let telegram = null;
+if (process.env.TELEGRAM_BOT_TOKEN) {
+  const allowedIds = (process.env.TELEGRAM_ALLOWED_IDS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  telegram = createTelegramBot({
+    token: process.env.TELEGRAM_BOT_TOKEN,
+    allowedIds,
+    stateDir: path.join(config.workdir, '.puls'),
+    runClaude,
+    running,
+    log,
+    apiBase: process.env.TELEGRAM_API_BASE,
+  });
+  telegram.start();
+  if (allowedIds.length === 0) {
+    log('telegram: TELEGRAM_ALLOWED_IDS пуст. Напишите боту, он пришлёт ваш ID, впишите его в .env.');
+  }
+}
+
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     log(`получен ${sig}, останавливаюсь`);
+    if (telegram) telegram.stop();
     for (const child of running.values()) child.kill('SIGTERM');
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 5000).unref();
