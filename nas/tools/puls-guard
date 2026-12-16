@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""puls-guard: сторож Claude Code (хук PreToolUse).
+
+Запускается перед каждым действием Пульса и запрещает опасное, даже если Пульса
+уговорили это сделать (через файл, сайт, ответ другого ИИ или бота).
+Код выхода 2 = действие запрещено, текст из stderr видит Пульс.
+Файл принадлежит root, Пульс не может его изменить.
+"""
+
+import json
+import re
+import sys
+
+SECRET_PATHS = [
+    r"/run/puls\b",
+    r"/opt/puls/config\b",
+    r"\.credentials\.json",
+    r"/home/puls/\.claude\.json",
+    r"\.puls-telegram-helper",
+    r"(^|/)\.env(\b|$)",
+    r"/proc/\d+/environ|/proc/self/environ",
+]
+
+BASH_RULES = [
+    (r"\b(chown|chgrp|setfacl|chattr)\b", "менять владельцев и ACL файлов запрещено (это ломает права Synology)"),
+    (r"\bchmod\b[^\n]*(/site|/volume|\.\./)|\bcd\b[^\n]*;?[^\n]*\bchmod\b|\bchmod\b[^\n]*\s/(?!workspace|tmp|home/puls)", "менять права на файлы сайта и NAS запрещено (это ломает ACL Synology)"),
+    (r"\brm\s+(-[a-zA-Z]*\s+)*(/|/site|/site/|/workspace|/workspace/|/home/puls|~|\*)\s*($|[;&|])", "удаление корня, сайта или рабочей папки запрещено"),
+    (r"\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", "запускать скрипты прямо из интернета запрещено"),
+    (r"base64\s+(-d|--decode)[^\n|]*\|\s*(ba|z|da)?sh\b", "запускать закодированные команды запрещено"),
+    (r"\b(nc|ncat|netcat|socat|telnet)\b", "сетевые оболочки запрещены"),
+    (r"\b(mkfs|fdisk|parted|wipefs|shutdown|reboot|halt|poweroff)\b", "операции с дисками и питанием запрещены"),
+    (r"\bdd\b[^\n]*\bof=/dev/", "запись на устройства запрещена"),
+    (r"\b(crontab|systemctl|ssh-keygen|authorized_keys|sudo|su)\b", "автозапуск, ключи и повышение прав запрещены"),
+    (r"(^|[\s;&|])(env|printenv|export\s+-p|set)\s*($|[;&|>])", "показывать переменные окружения (там секреты) запрещено"),
+    (r"\b(claude)\b[^\n]*(--dangerously|auth\s+(logout|login)|setup-token)", "менять вход Claude запрещено"),
+]
+
+
+def deny(reason):
+    print(f"Сторож Пульса: {reason}. Если это действительно нужно, хозяин сделает это сам.", file=sys.stderr)
+    sys.exit(2)
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        return  # не смогли разобрать: не мешаем
+    tool = data.get("tool_name", "")
+    inp = data.get("tool_input") or {}
+
+    if tool == "Bash":
+        cmd = str(inp.get("command", ""))
+        for pattern, reason in BASH_RULES:
+            if re.search(pattern, cmd):
+                deny(reason)
+        for p in SECRET_PATHS:
+            if re.search(p, cmd):
+                deny("читать файлы с паролями и ключами запрещено")
+        return
+
+    path = str(inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or "")
+    if path:
+        for p in SECRET_PATHS:
+            if re.search(p, path):
+                deny("доступ к файлам с паролями и ключами запрещён")
+        if tool in ("Write", "Edit", "MultiEdit") and re.match(r"^/(etc|usr|opt|bin|sbin|lib)\b", path):
+            deny("менять системные файлы контейнера запрещено")
+
+
+if __name__ == "__main__":
+    main()

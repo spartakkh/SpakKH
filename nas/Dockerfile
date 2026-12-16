@@ -67,7 +67,13 @@ COPY template /opt/puls/template
 COPY entrypoint.sh /opt/puls/entrypoint.sh
 COPY puls-login /usr/local/bin/puls-login
 COPY tools/ /usr/local/bin/
-RUN chmod +x /opt/puls/entrypoint.sh /usr/local/bin/puls-login /usr/local/bin/ask-ai /usr/local/bin/tg-bot /usr/local/bin/tg-login
+# Сторож команд: настройки Claude Code уровня «управляемые», их нельзя отключить
+# из самого Пульса. Файлы принадлежат root, Пульс не может их изменить.
+COPY config/managed-settings.json /etc/claude-code/managed-settings.json
+RUN chmod 755 /opt/puls/entrypoint.sh /usr/local/bin/puls-login /usr/local/bin/ask-ai \
+      /usr/local/bin/tg-bot /usr/local/bin/tg-login /usr/local/bin/puls-guard \
+ && chmod 644 /etc/claude-code/managed-settings.json \
+ && chown -R root:root /opt/puls /etc/claude-code
 
 ENV HOME=/home/puls \
     PUID=${PUID} \

@@ -13,6 +13,20 @@ services:
     init: true
     # NAS с 8 ГБ памяти: ограничиваем Пульса, чтобы сайту и DSM всегда хватало.
     mem_limit: 2g
+    # Защита: не больше 512 процессов, без повышения прав, только нужные возможности root
+    # (они нужны лишь при запуске, потом Пульс работает как обычный пользователь).
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - DAC_READ_SEARCH
+      - FOWNER
     env_file: .env
     environment:
       PULS_ADD_DIRS: /site

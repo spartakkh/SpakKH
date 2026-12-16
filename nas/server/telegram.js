@@ -10,7 +10,7 @@ const path = require('node:path');
 
 const MAX_MESSAGE = 4000; // лимит Телеграма 4096 символов, оставляем запас
 
-function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase }) {
+function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit }) {
   const api = `${apiBase || 'https://api.telegram.org'}/bot${token}`;
   const allowed = new Set(allowedIds.map(String));
   const stateFile = path.join(stateDir, 'telegram-sessions.json');
@@ -23,6 +23,16 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
   const busy = new Map(); // chatId -> child
   let offset = 0;
   let stopped = false;
+  const floods = new Map(); // chatId -> [timestamps]
+  const strangerSeen = new Map(); // userId -> время последнего ответа
+
+  function flooded(chatId, limit) {
+    const now = Date.now();
+    const list = (floods.get(chatId) || []).filter((t) => now - t < 60e3);
+    list.push(now);
+    floods.set(chatId, list);
+    return list.length > limit;
+  }
 
   function saveSessions() {
     try {
@@ -74,7 +84,13 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     const text = (msg.text || msg.caption || '').trim();
 
     if (!allowed.has(String(userId))) {
-      log(`telegram: чужой пользователь ${userId} (@${msg.from && msg.from.username})`);
+      const uname = msg.from && msg.from.username ? '@' + msg.from.username : 'без имени';
+      log(`telegram: чужой пользователь ${userId} (${uname})`);
+      if (audit) audit.write({ ev: 'tg_stranger', user: userId, username: uname });
+      const last = strangerSeen.get(userId) || 0;
+      if (Date.now() - last < 60 * 60e3) return; // отвечаем чужому не чаще раза в час
+      strangerSeen.set(userId, Date.now());
+      if (audit && allowed.size) audit.alert(`чужой человек пишет боту: ${uname}, ID ${userId}, текст: «${text.slice(0, 80)}»`);
       await send(
         chatId,
         `Это личный бот. Ваш Telegram ID: ${userId}. ` +
@@ -83,6 +99,10 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
       return;
     }
     if (msg.chat.type !== 'private') return; // в группах молчим
+    if (flooded(chatId, 20)) {
+      if (floods.get(chatId).length === 21) await send(chatId, 'Слишком много сообщений подряд, подождите минуту.');
+      return;
+    }
 
     if (text === '/start' || text === '/help') {
       await send(
@@ -124,7 +144,7 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     const tools = [];
 
     await new Promise((resolve) => {
-      const child = runClaude({ message: text, sessionId }, (ev) => {
+      const child = runClaude({ message: text, sessionId, source: 'telegram' }, (ev) => {
         if (ev.type === 'session') {
           sessions[chatId] = ev.session_id;
           saveSessions();
@@ -188,6 +208,11 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
   }
 
   return {
+    notify(text) {
+      for (const id of allowed) {
+        send(id, text).catch((err) => log('telegram: не удалось отправить тревогу:', err.message));
+      }
+    },
     start() {
       loop();
     },
