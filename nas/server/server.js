@@ -12,7 +12,36 @@ const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { createTelegramBot } = require('./telegram');
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
+
+// Настройки читаем прямо из файла .env, подключённого в контейнер.
+// Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
+// которые добавляют некоторые редакторы.
+const ENV_FILE = process.env.PULS_ENV_FILE || '/opt/puls/config/puls.env';
+const envFromFile = loadEnvFile(ENV_FILE);
+for (const [k, v] of Object.entries(envFromFile)) {
+  if (v !== '') process.env[k] = v;
+}
+
+function loadEnvFile(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return {};
+  }
+  const out = {};
+  for (let line of text.replace(/^\uFEFF/, '').split(/\r?\n|\r/)) {
+    line = line.replace(/^\uFEFF/, '').trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
 
 const config = {
   port: Number(process.env.PORT || 8787),
@@ -349,6 +378,11 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(config.port, config.host, () => {
   log(`Пульс ${VERSION} слушает http://${config.host}:${config.port}, рабочая папка ${config.workdir}`);
+  log(
+    Object.keys(envFromFile).length
+      ? `настройки прочитаны из ${ENV_FILE}, пароль: ${config.token.length} символов`
+      : `файл ${ENV_FILE} не найден, настройки взяты из окружения контейнера`
+  );
 });
 
 let telegram = null;

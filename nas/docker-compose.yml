@@ -24,6 +24,8 @@ services:
       - puls-home:/home/puls
       # Рабочая папка Пульса: характер (CLAUDE.md), память, его проекты.
       - puls-workspace:/workspace
+      # Файл настроек. Пульс читает его сам при каждом запуске.
+      - ./.env:/opt/puls/config/puls.env:ro
       # Сайт, которым Пульс управляет.
       - ${SITE_DIR:-/volume1/web}:/site
 
