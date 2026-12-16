@@ -1,0 +1,220 @@
+// Связь с ядром Пульса на NAS.
+//
+// Как программа проходит Cloudflare Access:
+//  * Режим «Вход по почте» (по умолчанию). Программа открывает своё маленькое окно
+//    со страницей входа Cloudflare, вы вводите почту и код из письма, как в браузере.
+//    Cloudflare выдаёт пропуск (cookie CF_Authorization), программа хранит его у себя
+//    и прикладывает к каждому запросу. Когда пропуск истечёт, окно входа откроется снова.
+//  * Режим «Служебный токен». В Cloudflare создаётся пара Client ID / Client Secret,
+//    программа отправляет их в заголовках, и вход по почте не нужен совсем.
+// Если адрес Пульса домашний (например http://192.168.1.10:8787), Cloudflare не участвует.
+//
+// Все запросы идут через сетевой стек Chromium (net.request), поэтому работают
+// прокси и сертификаты Windows.
+
+'use strict';
+
+const { net, session, BrowserWindow } = require('electron');
+const config = require('./config');
+
+const PARTITION = 'persist:puls';
+
+class AccessError extends Error {
+  constructor() {
+    super('Нужен вход через Cloudflare');
+    this.code = 'ACCESS';
+  }
+}
+
+function ses() {
+  return session.fromPartition(PARTITION);
+}
+
+function baseUrl() {
+  return String(config.get('serverUrl') || '').trim().replace(/\/+$/, '');
+}
+
+function accessHeaders() {
+  if (config.get('accessMode') !== 'service') return {};
+  const id = config.get('cfClientId');
+  const secret = config.get('cfClientSecret');
+  return id && secret ? { 'CF-Access-Client-Id': id, 'CF-Access-Client-Secret': secret } : {};
+}
+
+// Один запрос. onChunk (необязательно) получает кусочки ответа по мере прихода.
+function request({ method = 'GET', path, body, headers = {}, auth = true, onChunk, signal }) {
+  return new Promise((resolve, reject) => {
+    const url = baseUrl() + path;
+    if (!/^https?:\/\//.test(url)) return reject(new Error('Не задан адрес Пульса в настройках'));
+    let req;
+    try {
+      req = net.request({
+        method,
+        url,
+        session: ses(),
+        useSessionCookies: true,
+        redirect: 'manual',
+        cache: 'no-store',
+      });
+    } catch (err) {
+      return reject(err);
+    }
+    const all = { ...accessHeaders(), ...headers };
+    if (auth) all.Authorization = 'Bearer ' + config.get('token');
+    if (body !== undefined) all['Content-Type'] = 'application/json';
+    for (const [k, v] of Object.entries(all)) req.setHeader(k, v);
+
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    // Cloudflare Access без пропуска отправляет на свою страницу входа.
+    req.on('redirect', (status, m, redirectUrl) => {
+      req.abort();
+      if (/cloudflareaccess\.com|\/cdn-cgi\/access\//.test(redirectUrl)) fail(new AccessError());
+      else fail(new Error(`Сервер перенаправил на ${redirectUrl}. Проверьте адрес Пульса.`));
+    });
+
+    req.on('response', (res) => {
+      const type = String(res.headers['content-type'] || '');
+      const status = res.statusCode;
+      // 401/403 не от Пульса (Пульс всегда отвечает JSON): это Cloudflare.
+      if ((status === 401 || status === 403) && !type.includes('json')) {
+        res.on('data', () => {});
+        return fail(new AccessError());
+      }
+      const chunks = [];
+      res.on('data', (chunk) => {
+        if (onChunk && status === 200) onChunk(chunk.toString('utf8'));
+        else chunks.push(chunk);
+      });
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try {
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          /* не JSON */
+        }
+        resolve({ status, json, text, type });
+      });
+      res.on('error', fail);
+    });
+    req.on('error', (err) => fail(new Error(humanNetError(err))));
+    if (signal) signal.addEventListener('abort', () => req.abort(), { once: true });
+    if (body !== undefined) req.write(JSON.stringify(body));
+    req.end();
+  });
+}
+
+function humanNetError(err) {
+  const m = String(err && err.message || err);
+  if (/NAME_NOT_RESOLVED/.test(m)) return 'Адрес Пульса не найден. Проверьте его в настройках и интернет.';
+  if (/CONNECTION_REFUSED|ADDRESS_UNREACHABLE|CONNECTION_TIMED_OUT|TIMED_OUT/.test(m)) return 'NAS не отвечает. Включён ли контейнер puls-core?';
+  if (/INTERNET_DISCONNECTED/.test(m)) return 'Нет интернета.';
+  if (/CERT/.test(m)) return 'Проблема с сертификатом сайта: ' + m;
+  return m;
+}
+
+async function health() {
+  const r = await request({ path: '/api/health', auth: false });
+  if (r.status !== 200 || !r.json || !r.json.ok) throw new Error(`Пульс ответил кодом ${r.status}`);
+  return r.json;
+}
+
+async function status() {
+  const r = await request({ path: '/api/status' });
+  if (r.status === 401) throw Object.assign(new Error('Неверный пароль Пульса'), { code: 'TOKEN' });
+  if (r.status !== 200) throw new Error((r.json && r.json.error) || `Код ${r.status}`);
+  return r.json;
+}
+
+// Сообщение Пульсу с потоковым ответом. onEvent получает события сервера:
+// session, delta, tool, done, error.
+async function chat({ message, sessionId, onEvent, signal }) {
+  let buffer = '';
+  let finished = false;
+  const parse = (chunk) => {
+    buffer += chunk.replace(/\r\n/g, '\n');
+    let idx;
+    while ((idx = buffer.indexOf('\n\n')) >= 0) {
+      const block = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      const dataLines = block.split('\n').filter((l) => l.startsWith('data:'));
+      if (!dataLines.length) continue;
+      try {
+        const ev = JSON.parse(dataLines.map((l) => l.slice(5).trim()).join('\n'));
+        if (ev.type === 'done' || ev.type === 'error') finished = true;
+        onEvent(ev);
+      } catch {
+        /* пропускаем битый кусок */
+      }
+    }
+  };
+  const r = await request({
+    method: 'POST',
+    path: '/api/chat',
+    headers: { Accept: 'text/event-stream' },
+    body: { message, session_id: sessionId || undefined, stream: true },
+    onChunk: parse,
+    signal,
+  });
+  if (r.status === 401) throw Object.assign(new Error('Неверный пароль Пульса. Откройте настройки.'), { code: 'TOKEN' });
+  if (r.status === 409) throw new Error('Пульс ещё отвечает в этой беседе. Подождите или нажмите «Стоп».');
+  if (r.status !== 200) throw new Error((r.json && r.json.error) || `Пульс ответил кодом ${r.status}`);
+  if (buffer.trim()) parse('\n\n');
+  if (!finished) onEvent({ type: 'error', message: 'Связь оборвалась до конца ответа' });
+}
+
+async function stop(sessionId) {
+  if (!sessionId) return;
+  await request({ method: 'POST', path: '/api/stop', body: { session_id: sessionId } }).catch(() => {});
+}
+
+// Окно входа Cloudflare. Возвращает true, когда пропуск получен.
+let loginPromise = null;
+function login(parent) {
+  if (loginPromise) return loginPromise;
+  loginPromise = new Promise((resolve) => {
+    const target = baseUrl() + '/api/health';
+    const win = new BrowserWindow({
+      width: 520,
+      height: 720,
+      title: 'Пульс: вход через Cloudflare',
+      parent: parent && !parent.isDestroyed() ? parent : undefined,
+      autoHideMenuBar: true,
+      backgroundColor: '#ffffff',
+      webPreferences: { partition: PARTITION, contextIsolation: true, sandbox: true },
+    });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      loginPromise = null;
+      if (!win.isDestroyed()) win.close();
+      resolve(ok);
+    };
+    const check = async (url) => {
+      if (!url.startsWith(baseUrl())) return;
+      const cookies = await ses().cookies.get({ url: baseUrl(), name: 'CF_Authorization' });
+      if (cookies.length) finish(true);
+    };
+    win.webContents.on('did-navigate', (e, url) => check(url));
+    win.webContents.on('did-redirect-navigation', (e, url) => check(url));
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.on('closed', () => finish(false));
+    win.loadURL(target).catch(() => {});
+  });
+  return loginPromise;
+}
+
+async function logoutAccess() {
+  await ses().clearStorageData({ storages: ['cookies'] });
+}
+
+module.exports = { health, status, chat, stop, login, logoutAccess, AccessError };

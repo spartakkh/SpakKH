@@ -1,0 +1,456 @@
+// Пульс для Windows: сфера на рабочем столе, окно чата, Ctrl+Пробел, иконка у часов, голос.
+
+'use strict';
+
+const path = require('node:path');
+const {
+  app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, shell, nativeImage, session, dialog,
+} = require('electron');
+const config = require('./config');
+const api = require('./api');
+
+const ASSETS = path.join(__dirname, '..', 'assets');
+const IS_DEV = process.argv.includes('--dev');
+
+let orbWin = null;
+let chatWin = null;
+let tray = null;
+let quitting = false;
+
+const state = {
+  conn: 'unknown',   // ok | offline | login | token | unknown
+  busy: false,       // Пульс отвечает
+  voice: 'idle',     // idle | listening | transcribing | speaking
+  lastError: '',
+};
+let chatAbort = null;
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => showChat());
+  app.whenReady().then(start);
+}
+
+app.setAppUserModelId('com.spakkh.puls');
+
+function start() {
+  config.load();
+  Menu.setApplicationMenu(null);
+
+  // Микрофон разрешаем только нашим собственным окнам.
+  session.defaultSession.setPermissionRequestHandler((wc, permission, cb, details) => {
+    const own = String(details.requestingUrl || wc.getURL()).startsWith('file://');
+    cb(own && (permission === 'media' || permission === 'clipboard-sanitized-write'));
+  });
+
+  createOrb();
+  createChat();
+  createTray();
+  registerHotkeys();
+  applyAutostart();
+  healthLoop();
+}
+
+// ---------- окна ----------
+
+function webPrefs() {
+  return {
+    preload: path.join(__dirname, 'preload.js'),
+    contextIsolation: true,
+    nodeIntegration: false,
+    sandbox: true,
+    backgroundThrottling: false,
+  };
+}
+
+function guardNavigation(win) {
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!url.startsWith('file://')) {
+      e.preventDefault();
+      if (/^https?:\/\//.test(url)) shell.openExternal(url);
+    }
+  });
+}
+
+function createOrb() {
+  const size = config.get('orbSize') || 160;
+  const area = screen.getPrimaryDisplay().workArea;
+  let pos = config.get('orbPos');
+  if (!pos || !screen.getAllDisplays().some((d) => inside(d.workArea, pos.x + size / 2, pos.y + size / 2))) {
+    pos = { x: area.x + area.width - size - 24, y: area.y + area.height - size - 24 };
+  }
+  orbWin = new BrowserWindow({
+    x: pos.x,
+    y: pos.y,
+    width: size,
+    height: size,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    focusable: true,
+    show: false,
+    webPreferences: webPrefs(),
+  });
+  orbWin.setAlwaysOnTop(true, 'floating');
+  orbWin.setVisibleOnAllWorkspaces(true);
+  orbWin.loadFile(path.join(__dirname, 'orb.html'));
+  guardNavigation(orbWin);
+  orbWin.once('ready-to-show', () => {
+    if (config.get('orbVisible')) orbWin.showInactive();
+    pushState();
+  });
+  orbWin.on('close', (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      setOrbVisible(false);
+    }
+  });
+}
+
+function inside(r, x, y) {
+  return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
+}
+
+function createChat() {
+  chatWin = new BrowserWindow({
+    width: 440,
+    height: 640,
+    minWidth: 340,
+    minHeight: 420,
+    frame: false,
+    show: false,
+    skipTaskbar: false,
+    backgroundColor: '#0b0f1a',
+    title: 'Пульс',
+    icon: path.join(ASSETS, 'icon.png'),
+    webPreferences: webPrefs(),
+  });
+  chatWin.loadFile(path.join(__dirname, 'chat.html'));
+  guardNavigation(chatWin);
+  chatWin.on('close', (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      chatWin.hide();
+    }
+  });
+  if (IS_DEV) chatWin.webContents.openDevTools({ mode: 'detach' });
+}
+
+function placeChat() {
+  const [w, h] = chatWin.getSize();
+  let area;
+  let x;
+  let y;
+  if (orbWin && orbWin.isVisible()) {
+    const ob = orbWin.getBounds();
+    area = screen.getDisplayNearestPoint({ x: ob.x, y: ob.y }).workArea;
+    x = ob.x + ob.width / 2 > area.x + area.width / 2 ? ob.x - w - 8 : ob.x + ob.width + 8;
+    y = ob.y + ob.height - h;
+  } else {
+    area = screen.getPrimaryDisplay().workArea;
+    x = area.x + area.width - w - 24;
+    y = area.y + area.height - h - 24;
+  }
+  x = Math.min(Math.max(x, area.x + 8), area.x + area.width - w - 8);
+  y = Math.min(Math.max(y, area.y + 8), area.y + area.height - h - 8);
+  chatWin.setPosition(Math.round(x), Math.round(y));
+}
+
+let chatPlaced = false;
+function showChat(opts = {}) {
+  if (!chatWin) return;
+  if (!chatPlaced || !chatWin.isVisible()) {
+    if (!chatPlaced) placeChat();
+    chatPlaced = true;
+  }
+  chatWin.show();
+  chatWin.focus();
+  chatWin.webContents.send('chat:focus', opts);
+}
+
+function toggleChat() {
+  if (chatWin.isVisible() && chatWin.isFocused()) chatWin.hide();
+  else showChat();
+}
+
+function setOrbVisible(v) {
+  config.set({ orbVisible: v });
+  if (v) orbWin.showInactive();
+  else orbWin.hide();
+  rebuildTrayMenu();
+}
+
+// ---------- иконка у часов ----------
+
+function createTray() {
+  const img = nativeImage.createFromPath(path.join(ASSETS, 'tray.png'));
+  tray = new Tray(img);
+  tray.setToolTip('Пульс');
+  tray.on('click', toggleChat);
+  rebuildTrayMenu();
+}
+
+function rebuildTrayMenu() {
+  if (!tray) return;
+  const hk = config.get('hotkey').replace('Control', 'Ctrl').replace('Space', 'Пробел');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: `Открыть чат (${hk})`, click: () => showChat() },
+    { label: 'Сказать голосом', click: () => startVoice() },
+    { type: 'separator' },
+    { label: 'Показывать сферу', type: 'checkbox', checked: config.get('orbVisible'), click: (m) => setOrbVisible(m.checked) },
+    { label: 'Запускать вместе с Windows', type: 'checkbox', checked: config.get('autostart'), click: (m) => { config.set({ autostart: m.checked }); applyAutostart(); } },
+    { label: 'Настройки', click: () => showChat({ settings: true }) },
+    { type: 'separator' },
+    { label: 'Выйти из Пульса', click: () => { quitting = true; app.quit(); } },
+  ]));
+}
+
+function applyAutostart() {
+  if (!app.isPackaged) return;
+  app.setLoginItemSettings({ openAtLogin: Boolean(config.get('autostart')) });
+}
+
+// ---------- горячие клавиши ----------
+
+function registerHotkeys() {
+  globalShortcut.unregisterAll();
+  const problems = [];
+  const hk = config.get('hotkey');
+  const vhk = config.get('voiceHotkey');
+  if (hk && !safeRegister(hk, toggleChat)) problems.push(hk);
+  if (vhk && !safeRegister(vhk, startVoice)) problems.push(vhk);
+  rebuildTrayMenu();
+  return problems;
+}
+
+function safeRegister(accel, fn) {
+  try {
+    return globalShortcut.register(accel, fn);
+  } catch {
+    return false;
+  }
+}
+
+function startVoice() {
+  showChat();
+  chatWin.webContents.send('voice:toggle');
+}
+
+app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('before-quit', () => { quitting = true; });
+app.on('window-all-closed', () => { /* живём в трее */ });
+
+// ---------- состояние сферы ----------
+
+function orbMode() {
+  if (state.voice === 'listening') return 'listening';
+  if (state.voice === 'speaking') return 'speaking';
+  if (state.busy || state.voice === 'transcribing') return 'thinking';
+  if (state.conn === 'offline') return 'offline';
+  if (state.conn === 'login' || state.conn === 'token') return 'attention';
+  return 'idle';
+}
+
+function pushState() {
+  const payload = { mode: orbMode(), ...state };
+  for (const w of [orbWin, chatWin]) {
+    if (w && !w.isDestroyed()) w.webContents.send('state', payload);
+  }
+  if (tray) {
+    const tips = {
+      idle: 'Пульс: на связи',
+      thinking: 'Пульс думает…',
+      listening: 'Пульс слушает',
+      speaking: 'Пульс говорит',
+      offline: 'Пульс: нет связи с NAS',
+      attention: state.conn === 'token' ? 'Пульс: нужен пароль' : 'Пульс: нужен вход через Cloudflare',
+    };
+    tray.setToolTip(tips[payload.mode] || 'Пульс');
+  }
+}
+
+function setConn(conn, err = '') {
+  state.conn = conn;
+  state.lastError = err;
+  pushState();
+}
+
+async function checkConnection() {
+  try {
+    await api.health();
+    if (!config.get('token')) return setConn('token', 'Введите пароль Пульса в настройках');
+    await api.status();
+    setConn('ok');
+  } catch (err) {
+    if (err.code === 'ACCESS') setConn('login', err.message);
+    else if (err.code === 'TOKEN') setConn('token', err.message);
+    else setConn('offline', err.message);
+  }
+  return { ...state };
+}
+
+let firstCheck = true;
+async function healthLoop() {
+  await checkConnection();
+  if (firstCheck) {
+    firstCheck = false;
+    const noToken = !config.get('token');
+    if (state.conn === 'token' || state.conn === 'login') showChat({ settings: noToken || state.conn === 'token' });
+    // Без пароля сначала просим пароль; окно Cloudflare откроется после «Сохранить».
+    if (!noToken && state.conn === 'login' && config.get('accessMode') === 'login') {
+      if (await api.login(chatWin)) await checkConnection();
+    }
+  }
+  setTimeout(healthLoop, state.conn === 'ok' ? 60000 : 20000);
+}
+
+// ---------- обмен с окнами ----------
+
+ipcMain.handle('settings:get', () => ({ ...config.publicView(), version: app.getVersion() }));
+
+ipcMain.handle('settings:set', async (e, patch) => {
+  const clean = { ...patch };
+  // Пустое поле пароля значит «не менять».
+  for (const k of ['token', 'cfClientSecret']) if (clean[k] === '' || clean[k] == null) delete clean[k];
+  config.set(clean);
+  const problems = registerHotkeys();
+  applyAutostart();
+  if ('orbVisible' in clean) setOrbVisible(Boolean(clean.orbVisible));
+  let result = await checkConnection();
+  if (result.conn === 'login' && config.get('accessMode') === 'login') {
+    if (await api.login(chatWin)) result = await checkConnection();
+  }
+  return { ...result, hotkeyProblems: problems };
+});
+
+ipcMain.handle('conn:check', () => checkConnection());
+ipcMain.handle('state:get', () => ({ mode: orbMode(), ...state }));
+
+ipcMain.handle('access:login', async () => {
+  await api.logoutAccess();
+  const ok = await api.login(chatWin);
+  await checkConnection();
+  return ok;
+});
+
+ipcMain.handle('chat:send', async (e, message) => {
+  if (state.busy) return { ok: false, error: 'Пульс ещё отвечает' };
+  state.busy = true;
+  pushState();
+  const send = (ev) => {
+    if (ev.type === 'session' || (ev.type === 'done' && ev.session_id)) config.set({ sessionId: ev.session_id });
+    if (!chatWin.isDestroyed()) chatWin.webContents.send('chat:event', ev);
+  };
+  const attempt = async () => {
+    chatAbort = new AbortController();
+    await api.chat({ message, sessionId: config.get('sessionId'), onEvent: send, signal: chatAbort.signal });
+  };
+  try {
+    try {
+      await attempt();
+    } catch (err) {
+      if (err.code !== 'ACCESS') throw err;
+      setConn('login', err.message);
+      if (config.get('accessMode') !== 'login') throw new Error('Cloudflare не пропускает служебный токен. Проверьте его в настройках.');
+      if (!(await api.login(chatWin))) throw new Error('Вход через Cloudflare не завершён');
+      await attempt();
+    }
+    if (state.conn !== 'ok') checkConnection();
+    return { ok: true };
+  } catch (err) {
+    if (err.code === 'TOKEN') setConn('token', err.message);
+    send({ type: 'error', message: err.message });
+    return { ok: false, error: err.message };
+  } finally {
+    chatAbort = null;
+    state.busy = false;
+    pushState();
+  }
+});
+
+ipcMain.handle('chat:stop', async () => {
+  await api.stop(config.get('sessionId'));
+  return true;
+});
+
+ipcMain.handle('chat:new', () => {
+  config.set({ sessionId: null });
+  return true;
+});
+
+ipcMain.handle('voice:transcribe', async (e, audio, model, lang) => {
+  state.voice = 'transcribing';
+  pushState();
+  try {
+    const whisper = require('./whisper');
+    const text = await whisper.transcribe(audio, {
+      model: model || config.get('voiceModel'),
+      lang: lang || config.get('voiceLang'),
+      onProgress: (p) => !chatWin.isDestroyed() && chatWin.webContents.send('voice:progress', p),
+    });
+    return { ok: true, text };
+  } catch (err) {
+    return { ok: false, error: 'Не удалось распознать речь: ' + err.message };
+  } finally {
+    state.voice = 'idle';
+    pushState();
+  }
+});
+
+ipcMain.on('voice:state', (e, v) => {
+  state.voice = v;
+  pushState();
+});
+
+ipcMain.on('voice:level', (e, level) => {
+  if (orbWin && !orbWin.isDestroyed()) orbWin.webContents.send('voice:level', level);
+});
+
+ipcMain.on('chat:hide', () => chatWin.hide());
+ipcMain.on('chat:minimize', () => chatWin.minimize());
+
+ipcMain.on('orb:click', () => toggleChat());
+
+ipcMain.on('orb:menu', () => {
+  Menu.buildFromTemplate([
+    { label: 'Открыть чат', click: () => showChat() },
+    { label: 'Сказать голосом', click: () => startVoice() },
+    { label: 'Настройки', click: () => showChat({ settings: true }) },
+    { type: 'separator' },
+    { label: 'Спрятать сферу', click: () => setOrbVisible(false) },
+    { label: 'Выйти из Пульса', click: () => { quitting = true; app.quit(); } },
+  ]).popup({ window: orbWin });
+});
+
+ipcMain.on('orb:drag', (e, { dx, dy }) => {
+  const [x, y] = orbWin.getPosition();
+  orbWin.setPosition(Math.round(x + dx), Math.round(y + dy));
+});
+
+ipcMain.on('orb:dragend', () => {
+  const [x, y] = orbWin.getPosition();
+  config.set({ orbPos: { x, y } });
+});
+
+ipcMain.on('orb:ignore', (e, ignore) => {
+  orbWin.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+});
+
+process.on('uncaughtException', (err) => {
+  console.error(err);
+  if (app.isReady() && !quitting) {
+    dialog.showErrorBox('Пульс: ошибка', String(err && err.stack || err));
+  }
+});

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' blob: mediastream:; img-src 'self' data:">
+<title>Пульс</title>
+<link rel="stylesheet" href="chat.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span id="dot" class="dot"></span><b>Пульс</b><span id="statusText" class="muted"></span></div>
+  <div class="actions">
+    <button id="btnNew" title="Новая беседа">＋</button>
+    <button id="btnSettings" title="Настройки">⚙</button>
+    <button id="btnMin" title="Свернуть">–</button>
+    <button id="btnClose" title="Спрятать (Esc)">✕</button>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main id="log"></main>
+
+<footer>
+  <div id="voiceInfo" class="voice-info hidden"></div>
+  <div class="composer">
+    <button id="btnMic" class="round" title="Сказать голосом (Ctrl+Shift+Пробел)">🎤</button>
+    <textarea id="input" rows="1" placeholder="Напишите Пульсу…  Enter — отправить"></textarea>
+    <button id="btnSend" class="round primary" title="Отправить">➤</button>
+  </div>
+</footer>
+
+<section id="settings" class="settings hidden">
+  <div class="settings-head">
+    <b>Настройки</b>
+    <button id="btnSettingsClose" title="Закрыть">✕</button>
+  </div>
+  <div class="settings-body">
+    <label>Адрес Пульса
+      <input id="sUrl" type="url" placeholder="https://puls.pulsfin.com">
+      <small>Из дома можно указать адрес NAS напрямую, например http://192.168.1.10:8787</small>
+    </label>
+    <label>Пароль Пульса (PULS_TOKEN из файла .env на NAS)
+      <input id="sToken" type="password" autocomplete="off">
+      <small id="sTokenHint"></small>
+    </label>
+
+    <fieldset>
+      <legend>Cloudflare Access</legend>
+      <label class="row"><input type="radio" name="access" value="login"> Вход по почте с кодом (проще)</label>
+      <label class="row"><input type="radio" name="access" value="service"> Служебный токен (без писем)</label>
+      <div id="serviceFields" class="hidden">
+        <label>Client ID <input id="sCfId" type="text" autocomplete="off"></label>
+        <label>Client Secret <input id="sCfSecret" type="password" autocomplete="off"><small id="sCfHint"></small></label>
+      </div>
+      <button id="btnAccess" type="button">Войти в Cloudflare заново</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>Голос</legend>
+      <label>Модель распознавания
+        <select id="sModel">
+          <option value="base">Быстрая (base, ~80 МБ)</option>
+          <option value="small">Сбалансированная (small, ~250 МБ)</option>
+          <option value="medium">Точная (medium, ~800 МБ, медленнее)</option>
+        </select>
+        <small>Скачивается один раз при первом нажатии на микрофон.</small>
+      </label>
+      <label>Язык
+        <select id="sLang">
+          <option value="auto">Определять сам (русский и английский)</option>
+          <option value="ru">Только русский</option>
+          <option value="en">Только английский</option>
+        </select>
+      </label>
+      <label class="row"><input id="sAutoSend" type="checkbox"> Отправлять сразу после распознавания</label>
+      <label class="row"><input id="sSpeak" type="checkbox"> Озвучивать ответы Пульса</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Программа</legend>
+      <label class="row"><input id="sOrb" type="checkbox"> Показывать сферу на рабочем столе</label>
+      <label class="row"><input id="sAutostart" type="checkbox"> Запускать вместе с Windows</label>
+      <label>Открыть чат <input id="sHotkey" type="text"></label>
+      <label>Сказать голосом <input id="sVoiceHotkey" type="text"></label>
+    </fieldset>
+
+    <div class="settings-foot">
+      <button id="btnSave" class="primary">Сохранить и проверить связь</button>
+      <div id="saveResult" class="muted"></div>
+      <div id="version" class="muted"></div>
+    </div>
+  </div>
+</section>
+
+<script src="markdown.js"></script>
+<script src="chat.js"></script>
+</body>
+</html>
