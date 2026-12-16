@@ -19,9 +19,14 @@ services:
     ports:
       - "${PULS_PORT:-8787}:8787"
     volumes:
-      # Вход в Claude, настройки и история бесед. Не удаляйте, иначе придётся входить заново.
-      - ./data/home:/home/puls
+      # Вход в Claude, настройки и история бесед. Docker создаёт эти тома сам.
+      # Не удаляйте их, иначе придётся входить заново.
+      - puls-home:/home/puls
       # Рабочая папка Пульса: характер (CLAUDE.md), память, его проекты.
-      - ./data/workspace:/workspace
+      - puls-workspace:/workspace
       # Сайт, которым Пульс управляет.
       - ${SITE_DIR:-/volume1/web}:/site
+
+volumes:
+  puls-home:
+  puls-workspace:
