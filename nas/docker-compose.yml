@@ -4,6 +4,7 @@ services:
     build:
       context: .
       args:
+        BASE_IMAGE: ${BASE_IMAGE:-node:22-bookworm-slim}
         PUID: ${PUID:-1026}
         PGID: ${PGID:-100}
     image: puls-core:latest

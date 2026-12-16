@@ -1,5 +1,8 @@
 # Пульс: ядро на NAS (Claude Code + сервер сообщений)
-FROM node:22-bookworm-slim
+# Базовый образ можно брать с зеркала, если Docker Hub медленный или недоступен:
+# в .env задайте BASE_IMAGE=mirror.gcr.io/library/node:22-bookworm-slim
+ARG BASE_IMAGE=node:22-bookworm-slim
+FROM ${BASE_IMAGE}
 
 # Инструменты, которые пригодятся Пульсу для работы: git, python, curl, поиск по файлам.
 RUN apt-get update \
