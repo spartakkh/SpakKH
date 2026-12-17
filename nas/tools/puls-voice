@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""puls-voice: распознавание речи и озвучка текста для Пульса.
+
+  puls-voice stt ФАЙЛ [--lang ru|en|auto]     распознать речь, текст в stdout
+  puls-voice tts ВЫХОД.mp3 [--lang ru|en]      озвучить текст из stdin в MP3
+  puls-voice status                            что настроено
+
+Распознавание (PULS_STT=auto|groq|openai|local, по умолчанию auto):
+  1) GROQ_API_KEY   -> Groq, whisper-large-v3-turbo (быстро, есть бесплатный лимит)
+  2) OPENAI_API_KEY -> OpenAI, gpt-4o-mini-transcribe
+  3) локально       -> faster-whisper на процессоре NAS (медленнее, без интернета),
+                       модель PULS_STT_MODEL (по умолчанию small)
+Озвучка (PULS_TTS=auto|edge|openai|off):
+  1) edge-tts (голоса Microsoft, без ключа), PULS_TTS_VOICE_RU / PULS_TTS_VOICE_EN
+  2) OpenAI gpt-4o-mini-tts, если edge-tts не сработал и есть OPENAI_API_KEY
+"""
+import json
+import os
+import re
+import sys
+import urllib.request
+import uuid
+
+
+def load_env_file():
+    path = os.environ.get("PULS_ENV_FILE") or "/run/puls/puls.env"
+    try:
+        text = open(path, encoding="utf-8-sig").read()
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip('"').strip("'")
+        if k and v and not os.environ.get(k):
+            os.environ[k] = v
+
+
+load_env_file()
+ENV = os.environ.get
+
+
+def die(msg, code=1):
+    print(f"puls-voice: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------- распознавание ----------
+
+def multipart(fields, file_field, file_path):
+    boundary = uuid.uuid4().hex
+    parts = []
+    for k, v in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    name = os.path.basename(file_path)
+    with open(file_path, "rb") as f:
+        data = f.read()
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{name}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n".encode() + data + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def stt_cloud(url, key, model, path, lang):
+    fields = {"model": model, "response_format": "json"}
+    if lang in ("ru", "en"):
+        fields["language"] = lang
+    body, ctype = multipart(fields, "file", path)
+    req = urllib.request.Request(url, data=body, headers={"Authorization": f"Bearer {key}", "Content-Type": ctype})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read().decode()).get("text", "").strip()
+
+
+def stt_local(path, lang):
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        raise RuntimeError("faster-whisper не установлен")
+    model_name = ENV("PULS_STT_MODEL", "small")
+    cache = os.path.join(ENV("HOME", "/home/puls"), ".cache", "whisper")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 2, download_root=cache)
+    segs, _ = model.transcribe(path, language=lang if lang in ("ru", "en") else None, beam_size=1, vad_filter=True)
+    return " ".join(s.text.strip() for s in segs).strip()
+
+
+def stt(path, lang):
+    if not os.path.isfile(path):
+        die(f"нет файла {path}")
+    mode = ENV("PULS_STT", "auto").lower()
+    errors = []
+    plan = []
+    if mode in ("auto", "groq") and ENV("GROQ_API_KEY"):
+        plan.append(("Groq", lambda: stt_cloud("https://api.groq.com/openai/v1/audio/transcriptions",
+                                                ENV("GROQ_API_KEY"), ENV("GROQ_STT_MODEL", "whisper-large-v3-turbo"), path, lang)))
+    if mode in ("auto", "openai") and ENV("OPENAI_API_KEY"):
+        base = ENV("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        plan.append(("OpenAI", lambda: stt_cloud(f"{base}/audio/transcriptions",
+                                                  ENV("OPENAI_API_KEY"), ENV("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe"), path, lang)))
+    if mode in ("auto", "local"):
+        plan.append(("локально", lambda: stt_local(path, lang)))
+    if not plan:
+        die(f"распознавание не настроено (PULS_STT={mode}, нет нужного ключа)")
+    for name, fn in plan:
+        try:
+            text = fn()
+            if text:
+                return text
+            errors.append(f"{name}: пустой результат")
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if hasattr(e, "read"):
+                try:
+                    msg += " " + e.read().decode()[:200]
+                except Exception:  # noqa: BLE001
+                    pass
+            errors.append(f"{name}: {msg}")
+    die("не удалось распознать: " + "; ".join(errors))
+
+
+# ---------- озвучка ----------
+
+def clean_for_speech(text):
+    text = re.sub(r"```.*?```", " (код в тексте сообщения) ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"https?://\S+", "ссылка", text)
+    text = re.sub(r"^[#>\-\*\u2022\s]+", "", text, flags=re.M)
+    text = re.sub(r"[*_|#]+", "", text)
+    text = re.sub(r"\n{2,}", ". ", text)
+    text = re.sub(r"([^.!?:;,\s])[ \t]*\n", r"\1. ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    limit = int(ENV("PULS_TTS_MAX_CHARS", "1500"))
+    if len(text) > limit:
+        cut = text.rfind(".", 0, limit)
+        text = text[: cut + 1 if cut > limit // 2 else limit] + " Остальное в тексте сообщения."
+    return text
+
+
+def guess_lang(text):
+    cyr = len(re.findall(r"[А-Яа-яЁё]", text))
+    lat = len(re.findall(r"[A-Za-z]", text))
+    return "ru" if cyr >= lat else "en"
+
+
+def tts_edge(text, out, lang):
+    import asyncio
+    import edge_tts
+
+    voice = ENV("PULS_TTS_VOICE_RU", "ru-RU-DmitryNeural") if lang == "ru" else ENV("PULS_TTS_VOICE_EN", "en-US-AndrewNeural")
+    asyncio.run(edge_tts.Communicate(text, voice).save(out))
+
+
+def tts_openai(text, out, lang):
+    key = ENV("OPENAI_API_KEY")
+    if not key:
+        raise RuntimeError("нет OPENAI_API_KEY")
+    base = ENV("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    body = json.dumps({"model": ENV("OPENAI_TTS_MODEL", "gpt-4o-mini-tts"), "voice": ENV("OPENAI_TTS_VOICE", "onyx"),
+                       "input": text, "response_format": "mp3"}).encode()
+    req = urllib.request.Request(f"{base}/audio/speech", data=body,
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(out, "wb") as f:
+        f.write(r.read())
+
+
+def tts(out, lang):
+    mode = ENV("PULS_TTS", "auto").lower()
+    if mode == "off":
+        die("озвучка выключена (PULS_TTS=off)")
+    text = clean_for_speech(sys.stdin.read())
+    if not text:
+        die("нет текста для озвучки")
+    if lang not in ("ru", "en"):
+        lang = guess_lang(text)
+    errors = []
+    plan = []
+    if mode in ("auto", "edge"):
+        plan.append(("edge-tts", tts_edge))
+    if mode in ("auto", "openai"):
+        plan.append(("OpenAI", tts_openai))
+    for name, fn in plan:
+        try:
+            fn(text, out, lang)
+            if os.path.getsize(out) > 0:
+                return
+            errors.append(f"{name}: пустой файл")
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name}: {e}")
+    die("не удалось озвучить: " + "; ".join(errors))
+
+
+def status():
+    try:
+        import faster_whisper  # noqa: F401
+        local = "есть"
+    except ImportError:
+        local = "нет"
+    try:
+        import edge_tts  # noqa: F401
+        edge = "есть"
+    except ImportError:
+        edge = "нет"
+    print(f"распознавание: PULS_STT={ENV('PULS_STT', 'auto')}, Groq: {'ключ есть' if ENV('GROQ_API_KEY') else 'нет ключа'}, "
+          f"OpenAI: {'ключ есть' if ENV('OPENAI_API_KEY') else 'нет ключа'}, локально (faster-whisper): {local}, "
+          f"модель {ENV('PULS_STT_MODEL', 'small')}")
+    print(f"озвучка: PULS_TTS={ENV('PULS_TTS', 'auto')}, edge-tts: {edge}")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    lang = "auto"
+    if "--lang" in argv:
+        i = argv.index("--lang")
+        lang = argv[i + 1] if i + 1 < len(argv) else "auto"
+        argv = argv[:i] + argv[i + 2:]
+    cmd = argv[0]
+    if cmd == "stt" and len(argv) == 2:
+        print(stt(argv[1], lang))
+    elif cmd == "tts" and len(argv) == 2:
+        tts(argv[1], lang)
+    elif cmd == "status":
+        status()
+    else:
+        die("неверные аргументы, см. puls-voice --help", 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

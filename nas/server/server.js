@@ -13,8 +13,9 @@ const { spawn, execFile } = require('node:child_process');
 const { createTelegramBot } = require('./telegram');
 const security = require('./security');
 const { createUsers } = require('./users');
+const { createVoice } = require('./voice');
 
-const VERSION = '0.9.5';
+const VERSION = '0.9.6';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -192,6 +193,57 @@ function readBody(req) {
   });
 }
 
+// Сырое тело запроса (аудио) с ограничением размера.
+function readRaw(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        if (size - chunk.length <= limit) reject(Object.assign(new Error('Запись слишком большая'), { status: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+let voice = null;
+try {
+  voice = createVoice({ tmpDir: path.join(process.env.PULS_WORKDIR || '/workspace', '.puls', 'voice'), log });
+} catch (err) {
+  voice = null;
+}
+
+const AUDIO_EXT = { 'audio/ogg': '.ogg', 'audio/webm': '.webm', 'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'video/mp4': '.mp4' };
+
+async function handleVoiceStt(req, res) {
+  if (!voice) return sendJson(res, 503, { error: 'Голос не настроен' });
+  const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const ext = AUDIO_EXT[type];
+  if (!ext) return sendJson(res, 415, { error: 'Пришлите аудио: audio/ogg, audio/webm, audio/wav, audio/mpeg или audio/mp4' });
+  const buf = await readRaw(req, 10 * 1024 * 1024);
+  if (!buf.length) return sendJson(res, 400, { error: 'Пустая запись' });
+  const lang = ['ru', 'en'].includes(String(req.headers['x-puls-lang'])) ? String(req.headers['x-puls-lang']) : 'auto';
+  const text = await voice.transcribe(buf, { ext, lang });
+  audit.write({ ev: 'voice_stt', chars: text.length });
+  return sendJson(res, 200, { text });
+}
+
+async function handleVoiceTts(req, res) {
+  if (!voice) return sendJson(res, 503, { error: 'Голос не настроен' });
+  const body = await readBody(req);
+  const text = typeof body.text === 'string' ? body.text.slice(0, 20000) : '';
+  if (!text.trim()) return sendJson(res, 400, { error: 'Нужен текст' });
+  const lang = ['ru', 'en'].includes(body.lang) ? body.lang : 'auto';
+  const mp3 = await voice.speak(text, { lang });
+  res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'audio/mpeg', 'Content-Length': mp3.length, 'Cache-Control': 'no-store' });
+  return res.end(mp3);
+}
+
 const RULES_FILE = process.env.PULS_RULES_FILE || '/opt/puls/template/RULES.md';
 let rulesText = '';
 try {
@@ -230,6 +282,7 @@ function detectTools() {
     has('python3', ['-c', 'import pypdf, fitz; print("ok")']) ? 'PDF: pypdf и PyMuPDF (fitz) установлены.' : '',
     fs.existsSync('/usr/bin/pdftotext') ? 'PDF: pdftotext, pdftoppm, pdfinfo есть.' : '',
     fs.existsSync('/usr/bin/tesseract') ? 'Распознавание сканов: tesseract (rus+eng) есть.' : 'tesseract не установлен.',
+    fs.existsSync('/usr/local/bin/puls-voice') ? `Голос: ${has('sh', ['-c', 'puls-voice status 2>&1 | tr "\\n" " "'])}` : '',
     fs.existsSync('/usr/local/bin/ms365') ? 'Microsoft 365: команда ms365 есть (подключён ли аккаунт: ms365 status).' : '',
   ].filter(Boolean).join('\n');
 }
@@ -536,6 +589,15 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { error: 'Нужен пароль Пульса' });
       }
       lockout.success(ip);
+      const isVoice = pathname === '/api/voice/stt' || pathname === '/api/voice/tts';
+      if (isVoice && rateLimited(ip, 'voice', 30)) {
+        return sendJson(res, 429, { error: 'Слишком много голосовых запросов за минуту' });
+      }
+      if (isVoice && user.role !== 'owner' && rateLimited(user.id, 'guest', 10)) {
+        return sendJson(res, 429, { error: 'Гостевой лимит: не больше 10 сообщений в минуту' });
+      }
+      if (pathname === '/api/voice/stt' && req.method === 'POST') return await handleVoiceStt(req, res);
+      if (pathname === '/api/voice/tts' && req.method === 'POST') return await handleVoiceTts(req, res);
       if (pathname === '/api/chat' && rateLimited(ip, 'chat', 20)) {
         return sendJson(res, 429, { error: 'Слишком много сообщений за минуту' });
       }
@@ -600,6 +662,7 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
     drawingsDir: process.env.PULS_DRAWINGS_DIR || '/drawings',
     pdfDir: process.env.PULS_PDF_DIR || '/pdf',
     officeDir: process.env.PULS_OFFICE_DIR || '/office',
+    voice,
   });
   telegram.start();
   notifyOwner = (text) => telegram.notify(text);

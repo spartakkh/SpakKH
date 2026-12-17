@@ -10,7 +10,7 @@ const path = require('node:path');
 
 const MAX_MESSAGE = 4000; // лимит Телеграма 4096 символов, оставляем запас
 
-function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version, inboxDir, drawingsDir, pdfDir, officeDir }) {
+function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version, inboxDir, drawingsDir, pdfDir, officeDir, voice }) {
   const fileBase = `${apiBase || 'https://api.telegram.org'}/file/bot${token}`;
   const MAX_FILE = 20 * 1024 * 1024; // больше Телеграм ботам не отдаёт
 
@@ -27,12 +27,16 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     }
   }
 
-  async function downloadFile(fileId, wantedName) {
+  async function fetchFile(fileId) {
     const info = await call('getFile', { file_id: fileId });
     if (!info.file_path) throw new Error('Телеграм не отдал файл');
     const res = await fetch(`${fileBase}/${info.file_path}`, { signal: AbortSignal.timeout(120000) });
     if (!res.ok) throw new Error(`скачивание: HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
+    return { info, buf: Buffer.from(await res.arrayBuffer()) };
+  }
+
+  async function downloadFile(fileId, wantedName) {
+    const { info, buf } = await fetchFile(fileId);
     // Дата по часам NAS (TZ контейнера), а не по UTC.
     const day = new Date().toLocaleDateString('sv-SE');
     // Чертежи, PDF и документы Office кладём в свои папки (если они подключены), остальное во «входящие».
@@ -66,6 +70,33 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     sessions = {};
   }
   const busy = new Map(); // chatId -> child
+  // Голосовые ответы: auto (голосом на голосовое), on (всегда), off. Хранится по чатам.
+  const voiceFile = path.join(stateDir, 'telegram-voice.json');
+  let voicePrefs = {};
+  try {
+    voicePrefs = JSON.parse(fs.readFileSync(voiceFile, 'utf8'));
+  } catch {
+    voicePrefs = {};
+  }
+  const defaultVoiceMode = ['auto', 'on', 'off'].includes(process.env.PULS_VOICE_REPLY) ? process.env.PULS_VOICE_REPLY : 'auto';
+  const voiceMode = (chatId) => voicePrefs[chatId] || defaultVoiceMode;
+  function saveVoicePrefs() {
+    try {
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.writeFileSync(voiceFile, JSON.stringify(voicePrefs, null, 2));
+    } catch (err) {
+      log('telegram: не удалось сохранить настройки голоса:', err.message);
+    }
+  }
+
+  async function sendVoice(chatId, mp3) {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('voice', new Blob([mp3], { type: 'audio/mpeg' }), 'puls.mp3');
+    const res = await fetch(`${api}/sendVoice`, { method: 'POST', body: form, signal: AbortSignal.timeout(60000) });
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) throw new Error(data.description || `sendVoice: HTTP ${res.status}`);
+  }
   let offset = 0;
   let stopped = false;
   const floods = new Map(); // chatId -> [timestamps]
@@ -233,7 +264,25 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
         chatId,
         'Я Пульс. Пишите мне как обычно.\n/new: начать новую беседу\n/stop: остановить текущий ответ\n' +
           '/invite Имя: приглашение гостю (можно добавить срок, например /invite Анна 48ч)\n' +
-          '/users: гости\n/revoke ID: отозвать доступ'
+          '/users: гости\n/revoke ID: отозвать доступ\n' +
+          '/voice: голосовые ответы (auto, on, off). Голосовые сообщения я понимаю сам.'
+      );
+      return;
+    }
+    const vm = text.match(/^\/voice(?:\s+(on|off|auto|вкл|выкл|авто))?$/i);
+    if (vm) {
+      const map = { вкл: 'on', выкл: 'off', авто: 'auto' };
+      if (vm[1]) {
+        const m = map[vm[1].toLowerCase()] || vm[1].toLowerCase();
+        voicePrefs[chatId] = m;
+        saveVoicePrefs();
+      }
+      const cur = voiceMode(chatId);
+      const desc = { auto: 'отвечаю голосом на голосовые', on: 'отвечаю голосом всегда', off: 'отвечаю только текстом' };
+      await send(
+        chatId,
+        `Голосовые ответы: ${desc[cur]}.` + (voice ? '' : '\nОзвучка на сервере не настроена.') +
+          '\nИзменить: /voice auto, /voice on или /voice off'
       );
       return;
     }
@@ -249,8 +298,51 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
       await send(chatId, child ? 'Останавливаю.' : 'Сейчас ничего не выполняется.');
       return;
     }
-    // Файл (документ или фото): сохраняем во «входящие» и говорим Пульсу, где он лежит.
+    // Голосовое сообщение, кружок или аудио: распознаём и отвечаем как на текст.
     let prompt = text;
+    let fromVoice = false;
+    const audioMsg = msg.voice || msg.video_note || msg.audio;
+    if (audioMsg) {
+      if (!voice) {
+        await send(chatId, 'Распознавание голоса на сервере не настроено.');
+        return;
+      }
+      if (audioMsg.file_size && audioMsg.file_size > MAX_FILE) {
+        await send(chatId, 'Запись больше 20 МБ: Телеграм не даёт ботам скачивать такие.');
+        return;
+      }
+      if (busy.has(chatId)) {
+        await send(chatId, 'Я ещё отвечаю на прошлое сообщение. Подождите или отправьте /stop.');
+        return;
+      }
+      call('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+      try {
+        const { info, buf } = await fetchFile(audioMsg.file_id);
+        const ext = path.extname(info.file_path || '') || (msg.video_note ? '.mp4' : '.ogg');
+        const heard = await voice.transcribe(buf, { ext });
+        if (!heard) {
+          await send(chatId, 'Не разобрал слов в записи. Попробуйте ещё раз.');
+          return;
+        }
+        if (audit) audit.write({ ev: 'tg_voice', chars: heard.length, user: userId });
+        await send(chatId, `🎙 ${heard.length > 400 ? heard.slice(0, 400) + '…' : heard}`);
+        prompt = text ? `${text}\n\n${heard}` : heard;
+        fromVoice = true;
+      } catch (err) {
+        log('telegram: не удалось распознать голос:', err.message);
+        await send(chatId, `Не удалось распознать голос: ${err.message}`);
+        return;
+      }
+    }
+    const wantVoice = Boolean(voice) && (voiceMode(chatId) === 'on' || (voiceMode(chatId) === 'auto' && fromVoice));
+    if (fromVoice) {
+      prompt += '\n\n[Сообщение продиктовано голосом и распознано автоматически, в словах возможны ошибки распознавания.]';
+    }
+    if (wantVoice) {
+      prompt += '\n[Ответ будет озвучен голосом: отвечай коротко и разговорно, без таблиц, списков и блоков кода, если о них не просят.]';
+    }
+
+    // Файл (документ или фото): сохраняем во «входящие» и говорим Пульсу, где он лежит.
     const doc = msg.document || (Array.isArray(msg.photo) && msg.photo.length ? msg.photo[msg.photo.length - 1] : null);
     if (doc) {
       if (!isOwner) {
@@ -279,7 +371,7 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
       }
     }
     if (!prompt) {
-      await send(chatId, 'Пока я понимаю текст, документы и фото. Голосовые добавим позже.');
+      await send(chatId, 'Я понимаю текст, голосовые, документы и фото. Это сообщение пустое.');
       return;
     }
     if (busy.has(chatId)) {
@@ -315,6 +407,15 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
           }
           const reply = ev.type === 'done' ? ev.reply : `Ошибка: ${ev.message}`;
           send(chatId, reply)
+            .then(async () => {
+              if (!wantVoice || ev.type !== 'done' || !reply) return;
+              call('sendChatAction', { chat_id: chatId, action: 'record_voice' }).catch(() => {});
+              try {
+                await sendVoice(chatId, await voice.speak(reply));
+              } catch (err) {
+                log('telegram: не удалось озвучить ответ:', err.message);
+              }
+            })
             .catch((err) => log('telegram: не удалось отправить ответ:', err.message))
             .finally(resolve);
         }
@@ -333,6 +434,7 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
         commands: [
           { command: 'new', description: 'Новая беседа' },
           { command: 'stop', description: 'Остановить ответ' },
+          { command: 'voice', description: 'Голосовые ответы: auto, on, off' },
         ],
       }).catch(() => {});
     } catch (err) {
