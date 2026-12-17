@@ -6,6 +6,9 @@
   puls-pc open ПРИЛОЖЕНИЕ             открыть приложение (id или имя из list)
   puls-pc url АДРЕС [--browser ИМЯ]   открыть ссылку
   puls-pc media КЛАВИША               play_pause, next, prev, volume_up, volume_down, mute
+  puls-pc search СЕРВИС ЗАПРОС [--browser ИМЯ]
+                                      найти и открыть: yandex-music, vk-music, vk-video, youtube,
+                                      youtube-music, rutube, kinopoisk, ivi
   puls-pc run ДЕЙСТВИЕ 'JSON'         напрямую: pc.open или pc.media
 
 Техника в доме (ТВ и т. п.) управляется не здесь, а командой puls-devices.
@@ -65,6 +68,8 @@ def main(a):
             return
         apps = cat.get("pcApps") or []
         print("\n".join(f"{x.get('id')}  {x.get('name')}" for x in apps) or "список приложений пуст (программа ещё не присылала)")
+        if cat.get("searchable"):
+            print("поиск доступен в: " + ", ".join(cat["searchable"]))
     elif cmd == "open" and len(a) >= 2:
         run("pc.open", {"app": " ".join(a[1:])})
     elif cmd == "url" and len(a) >= 2:
@@ -74,6 +79,16 @@ def main(a):
             if i + 1 < len(a):
                 args["browser"] = a[i + 1]
         run("pc.open", args)
+    elif cmd == "search" and len(a) >= 3:
+        args = {"app": a[1]}
+        rest = a[2:]
+        if "--browser" in rest:
+            i = rest.index("--browser")
+            if i + 1 < len(rest):
+                args["browser"] = rest[i + 1]
+            rest = rest[:i] + rest[i + 2:]
+        args["query"] = " ".join(rest)
+        run("pc.search", args)
     elif cmd == "media" and len(a) == 2:
         run("pc.media", {"key": a[1]})
     elif cmd == "run" and len(a) >= 2:
