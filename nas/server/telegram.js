@@ -10,7 +10,7 @@ const path = require('node:path');
 
 const MAX_MESSAGE = 4000; // лимит Телеграма 4096 символов, оставляем запас
 
-function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users }) {
+function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version }) {
   let botName = '';
   const api = `${apiBase || 'https://api.telegram.org'}/bot${token}`;
   const allowed = new Set(allowedIds.map(String));
@@ -82,7 +82,8 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
   async function handleMessage(msg) {
     const chatId = msg.chat.id;
     const userId = msg.from && msg.from.id;
-    const text = (msg.text || msg.caption || '').trim();
+    // «/invite@ИмяБота Анна» → «/invite Анна»
+    const text = (msg.text || msg.caption || '').trim().replace(/^(\/[a-z_]+)@[A-Za-z0-9_]+/i, '$1');
 
     const isOwner = allowed.has(String(userId));
     let guest = !isOwner && users ? users.byTelegram(userId) : null;
@@ -164,6 +165,10 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
       }
     }
 
+    if (text === '/version') {
+      await send(chatId, `Пульс ${version || '?'}`);
+      return;
+    }
     if (text === '/start' || text === '/help') {
       if (!isOwner) {
         await send(chatId, 'Я Пульс. Пишите мне как обычно.\n/new: новая беседа\n/stop: остановить ответ');
