@@ -10,11 +10,21 @@ const path = require('node:path');
 
 const MAX_MESSAGE = 4000; // лимит Телеграма 4096 символов, оставляем запас
 
-function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version, inboxDir }) {
+function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version, inboxDir, drawingsDir }) {
   const fileBase = `${apiBase || 'https://api.telegram.org'}/file/bot${token}`;
   const MAX_FILE = 20 * 1024 * 1024; // больше Телеграм ботам не отдаёт
 
   // Скачивает файл из сообщения в папку «входящие» и возвращает путь.
+  const DRAWING_EXT = /\.(dwg|dxf|dwf|dws|dwt|pdf)$/i;
+  function canWrite(dir) {
+    try {
+      fs.accessSync(dir, fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function downloadFile(fileId, wantedName) {
     const info = await call('getFile', { file_id: fileId });
     if (!info.file_path) throw new Error('Телеграм не отдал файл');
@@ -22,7 +32,9 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     if (!res.ok) throw new Error(`скачивание: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
     const day = new Date().toISOString().slice(0, 10);
-    const dir = path.join(inboxDir, day);
+    // Чертежи кладём в папку чертежей (если она подключена), остальное во «входящие».
+    const isDrawing = DRAWING_EXT.test(wantedName || '') && drawingsDir && canWrite(drawingsDir);
+    const dir = isDrawing ? path.join(drawingsDir, 'Входящие', day) : path.join(inboxDir, day);
     fs.mkdirSync(dir, { recursive: true });
     const safe = (wantedName || path.basename(info.file_path))
       .replace(/[\/\\:*?"<>|\x00-\x1f]/g, '_')
