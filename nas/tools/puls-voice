@@ -39,7 +39,14 @@ def load_env_file():
 
 
 load_env_file()
-ENV = os.environ.get
+def ENV(name, default=None):
+    """Пустое значение в .env считаем как «не задано»."""
+    v = os.environ.get(name, "").strip()
+    return v if v else default
+
+
+# Подсказка распознаванию: имя ассистента и частые слова, чтобы «Пульс» не превращался в «Тульска».
+HINT = ENV("PULS_STT_PROMPT", "Пульс, привет. Разговор с ассистентом Пульс: NAS, AutoCAD, чертёж, DWG, PDF, Excel.")
 
 
 def die(msg, code=1):
@@ -67,6 +74,8 @@ def multipart(fields, file_field, file_path):
 
 def stt_cloud(url, key, model, path, lang):
     fields = {"model": model, "response_format": "json"}
+    if HINT:
+        fields["prompt"] = HINT
     if lang in ("ru", "en"):
         fields["language"] = lang
     body, ctype = multipart(fields, "file", path)
@@ -83,7 +92,8 @@ def stt_local(path, lang):
     model_name = ENV("PULS_STT_MODEL", "small")
     cache = os.path.join(ENV("HOME", "/home/puls"), ".cache", "whisper")
     model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 2, download_root=cache)
-    segs, _ = model.transcribe(path, language=lang if lang in ("ru", "en") else None, beam_size=1, vad_filter=True)
+    segs, _ = model.transcribe(path, language=lang if lang in ("ru", "en") else None, beam_size=1, vad_filter=True,
+                               initial_prompt=HINT or None)
     return " ".join(s.text.strip() for s in segs).strip()
 
 
