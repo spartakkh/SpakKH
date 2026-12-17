@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""puls-devices: техника в домашней сети (поиск, сопряжение, управление).
+
+  puls-devices scan [--timeout 6]          найти устройства в сети
+  puls-devices list                        сохранённые устройства
+  puls-devices found                       результат последнего поиска
+  puls-devices save ID [--name Имя] [--room Комната]
+  puls-devices remove ID
+  puls-devices pair ID                     сопряжение (на ТВ нажать «Разрешить»)
+  puls-devices cmd ID КОМАНДА [ЗНАЧЕНИЕ]   управление
+  Добавьте --json, чтобы получить ответ в JSON.
+
+Устройство можно указать по ID, имени или IP.
+Команды: power_on, power_off, volume_up, volume_down, set_volume N, mute,
+channel_up, channel_down, set_channel N, key ИМЯ, app ИМЯ_ИЛИ_ID, apps, toast ТЕКСТ, info.
+Поддержка: Samsung (Tizen, 2016+), LG (webOS), любые DLNA-устройства (громкость),
+включение по сети (Wake-on-LAN) для всех, у кого известен MAC.
+"""
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+HOME = os.environ.get("HOME", "/home/puls")
+DB = os.path.join(HOME, ".puls-devices.json")
+AS_JSON = False
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------- хранилище ----------
+
+def load():
+    try:
+        with open(DB, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    data.setdefault("devices", {})
+    data.setdefault("found", [])
+    data.setdefault("scanned_at", None)
+    return data
+
+
+def save_db(data):
+    tmp = DB + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, DB)
+
+
+def public(dev):
+    """Без секретов (ключи сопряжения не отдаём наружу)."""
+    return {k: v for k, v in dev.items() if k not in ("secret", "services", "location")}
+
+
+# ---------- поиск ----------
+
+def is_private(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+        return a.is_private and not a.is_loopback
+    except ValueError:
+        return False
+
+
+def arp_table():
+    out = {}
+    try:
+        with open("/proc/net/arp") as f:
+            for line in f.readlines()[1:]:
+                p = line.split()
+                if len(p) >= 4 and p[3] != "00:00:00:00:00:00":
+                    out[p[0]] = p[3].lower()
+    except OSError:
+        pass
+    return out
+
+
+def fetch(url, limit=256 * 1024, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read(limit)
+
+
+def strip_ns(tag):
+    return tag.split("}", 1)[-1]
+
+
+def parse_description(xml_bytes, base):
+    info = {"services": []}
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return info
+    url_base = base
+    for el in root.iter():
+        t = strip_ns(el.tag)
+        if t == "URLBase" and el.text:
+            url_base = el.text.strip()
+    dev = None
+    for el in root.iter():
+        if strip_ns(el.tag) == "device":
+            dev = el
+            break
+    if dev is None:
+        return info
+    for child in dev:
+        t = strip_ns(child.tag)
+        if t in ("friendlyName", "manufacturer", "modelName", "modelNumber", "deviceType") and child.text:
+            info[t] = child.text.strip()
+    for el in root.iter():
+        if strip_ns(el.tag) == "service":
+            s = {strip_ns(c.tag): (c.text or "").strip() for c in el}
+            if s.get("serviceType") and s.get("controlURL"):
+                info["services"].append({"type": s["serviceType"], "control": urllib.parse.urljoin(url_base, s["controlURL"])})
+    return info
+
+
+def ssdp_search(timeout):
+    msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n"
+           "MX: 2\r\nST: ssdp:all\r\n\r\n").encode()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+    sock.settimeout(0.5)
+    found = {}
+    end = time.time() + timeout
+    sent = 0
+    while time.time() < end:
+        if sent < 3 and time.time() > end - timeout + sent * 1.0:
+            try:
+                sock.sendto(msg, ("239.255.255.250", 1900))
+            except OSError:
+                pass
+            sent += 1
+        try:
+            data, (ip, _) = sock.recvfrom(4096)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        if not is_private(ip):
+            continue
+        headers = {}
+        for line in data.decode("utf-8", "replace").split("\r\n")[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        entry = found.setdefault(ip, {"ip": ip, "st": set(), "locations": set(), "server": ""})
+        if headers.get("st"):
+            entry["st"].add(headers["st"])
+        loc = headers.get("location", "")
+        if loc and urllib.parse.urlparse(loc).hostname == ip:
+            entry["locations"].add(loc)
+        entry["server"] = entry["server"] or headers.get("server", "")
+    sock.close()
+    return found
+
+
+MDNS_TYPES = [
+    "_googlecast._tcp.local.", "_androidtvremote2._tcp.local.", "_airplay._tcp.local.",
+    "_raop._tcp.local.", "_spotify-connect._tcp.local.", "_yandexio._tcp.local.",
+    "_ipp._tcp.local.", "_printer._tcp.local.", "_hap._tcp.local.", "_sonos._tcp.local.",
+    "_lgsmarttv._tcp.local.", "_webos-second-screen._tcp.local.",
+]
+
+
+def mdns_search(timeout):
+    try:
+        from zeroconf import ServiceBrowser, Zeroconf
+    except ImportError:
+        return {}
+    found = {}
+    lock = threading.Lock()
+    zc = Zeroconf()
+
+    class L:
+        def add_service(self, z, t, name):
+            info = z.get_service_info(t, name, 2000)
+            if not info:
+                return
+            props = {}
+            for k, v in (info.properties or {}).items():
+                try:
+                    props[k.decode()] = v.decode() if isinstance(v, bytes) else v
+                except Exception:  # noqa: BLE001
+                    pass
+            for addr in info.parsed_addresses():
+                if not is_private(addr) or ":" in addr:
+                    continue
+                with lock:
+                    e = found.setdefault(addr, {"ip": addr, "types": set(), "names": [], "props": {}})
+                    e["types"].add(t.replace(".local.", ""))
+                    e["names"].append(name.replace("." + t, ""))
+                    e["props"].update(props)
+
+        update_service = add_service
+
+        def remove_service(self, *a):
+            pass
+
+    browsers = [ServiceBrowser(zc, t, L()) for t in MDNS_TYPES]
+    time.sleep(timeout)
+    for b in browsers:
+        b.cancel()
+    zc.close()
+    return found
+
+
+BRANDS = [
+    ("samsung", r"samsung"), ("lg", r"\blg\b|lg electronics|webos"), ("sony", r"sony|bravia"),
+    ("philips", r"philips"), ("xiaomi", r"xiaomi|\bmi\b"), ("yandex", r"yandex"), ("tcl", r"\btcl\b"),
+    ("hisense", r"hisense"), ("haier", r"haier"), ("google", r"google|chromecast"), ("apple", r"apple"),
+    ("synology", r"synology"), ("keenetic", r"keenetic"), ("tp-link", r"tp-?link"), ("hp", r"\bhp\b|hewlett"),
+    ("epson", r"epson"), ("canon", r"canon"),
+]
+
+
+def classify(e):
+    text = " ".join([e.get("manufacturer", ""), e.get("modelName", ""), e.get("name", ""), e.get("server", ""),
+                     " ".join(e.get("st", [])), " ".join(e.get("mdns", [])), e.get("deviceType", "")]).lower()
+    brand = next((b for b, rx in BRANDS if re.search(rx, text)), None)
+    services = " ".join(s["type"] for s in e.get("services", [])).lower() + " " + text
+    if "printer" in services or "_ipp" in services:
+        kind = "printer"
+    elif "internetgatewaydevice" in services:
+        kind = "router"
+    elif re.search(r"tv|television|remotecontrolreceiver|webos|bravia|androidtv|lgsmarttv|dial", services):
+        kind = "tv"
+    elif re.search(r"yandexio|sonos|speaker|spotify|raop", services):
+        kind = "speaker"
+    elif "googlecast" in services:
+        kind = "cast"
+    elif "mediarenderer" in services:
+        kind = "tv"
+    elif "synology" in services or "nas" in services:
+        kind = "nas"
+    else:
+        kind = "other"
+    driver = None
+    if brand == "samsung" and kind == "tv":
+        driver = "samsung"
+    elif brand == "lg" and kind == "tv":
+        driver = "lg"
+    elif any("RenderingControl" in s["type"] for s in e.get("services", [])):
+        driver = "dlna"
+    elif e.get("mac"):
+        driver = "wol"
+    return brand, kind, driver
+
+
+def dev_id(mac, ip):
+    return "d" + hashlib.sha1((mac or ip).encode()).hexdigest()[:8]
+
+
+def scan(timeout):
+    ss, md = {}, {}
+    t1 = threading.Thread(target=lambda: ss.update(ssdp_search(timeout)))
+    t2 = threading.Thread(target=lambda: md.update(mdns_search(timeout)))
+    t1.start(), t2.start(), t1.join(), t2.join()
+    descs = {}
+
+    def get_desc(ip, loc):
+        try:
+            descs[ip] = dict(parse_description(fetch(loc), loc), location=loc)
+        except Exception:  # noqa: BLE001
+            pass
+
+    threads = []
+    for ip, e in ss.items():
+        locs = sorted(e["locations"], key=lambda u: ("MediaRenderer" not in u and "dmr" not in u.lower(), u))
+        if locs:
+            th = threading.Thread(target=get_desc, args=(ip, locs[0]))
+            th.start()
+            threads.append(th)
+    for th in threads:
+        th.join(5)
+    arp = arp_table()
+    data = load()
+    own_ips = set()
+    try:
+        own_ips.add(socket.gethostbyname(socket.gethostname()))
+    except OSError:
+        pass
+    result = []
+    for ip in sorted(set(ss) | set(md), key=lambda x: tuple(int(p) for p in x.split("."))):
+        e = {"ip": ip}
+        if ip in ss:
+            e["st"] = sorted(ss[ip]["st"])
+            e["server"] = ss[ip]["server"]
+        d = descs.get(ip, {})
+        e.update({k: d[k] for k in ("friendlyName", "manufacturer", "modelName", "deviceType") if k in d})
+        e["services"] = d.get("services", [])
+        e["location"] = d.get("location")
+        if ip in md:
+            e["mdns"] = sorted(md[ip]["types"])
+            props = md[ip]["props"]
+            e.setdefault("friendlyName", props.get("fn") or (md[ip]["names"] or [""])[0])
+            if props.get("md"):
+                e.setdefault("modelName", props["md"])
+        e["name"] = e.get("friendlyName") or e.get("modelName") or ip
+        e["mac"] = arp.get(ip)
+        brand, kind, driver = classify(e)
+        did = dev_id(e["mac"], ip)
+        saved = did in data["devices"]
+        if saved:  # обновим адрес и описание сохранённого устройства
+            data["devices"][did].update(ip=ip, mac=e["mac"] or data["devices"][did].get("mac"),
+                                        services=e["services"], location=e["location"])
+        result.append({"id": did, "name": e["name"], "ip": ip, "mac": e["mac"], "brand": brand,
+                       "model": e.get("modelName"), "type": kind, "driver": driver, "saved": saved,
+                       "services": e["services"], "location": e["location"],
+                       "via": sorted(set((["ssdp"] if ip in ss else []) + (["mdns"] if ip in md else [])))})
+    data["found"] = result
+    data["scanned_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    save_db(data)
+    return [public(r) for r in result if r["ip"] not in own_ips]
+
+
+# ---------- поиск устройства по ID/имени/IP ----------
+
+def find(data, ref, allow_found=True):
+    ref_l = ref.lower()
+    pool = list(data["devices"].values()) + ([d for d in data["found"] if d["id"] not in data["devices"]] if allow_found else [])
+    for d in pool:
+        if ref_l in (d["id"].lower(), (d.get("ip") or "").lower(), (d.get("name") or "").lower()):
+            return d
+    matches = [d for d in pool if ref_l in (d.get("name") or "").lower() or ref_l in (d.get("room") or "").lower()]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise Fail("подходит несколько устройств: " + ", ".join(f"{m['name']} ({m['id']})" for m in matches))
+    raise Fail(f"устройство «{ref}» не найдено. Сначала: puls-devices scan")
+
+
+# ---------- драйверы ----------
+
+def wol(mac, ip=None):
+    if not mac:
+        raise Fail("неизвестен MAC-адрес, включить по сети нельзя (выключенный ТВ включите один раз пультом и повторите поиск)")
+    raw = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    pkt = b"\xff" * 6 + raw * 16
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    targets = ["255.255.255.255"]
+    if ip:
+        targets.append(".".join(ip.split(".")[:3] + ["255"]))
+    for t in targets:
+        for port in (9, 7):
+            try:
+                s.sendto(pkt, (t, port))
+            except OSError:
+                pass
+    s.close()
+    return "сигнал включения отправлен"
+
+
+def soap(control, service, action, args):
+    body = "".join(f"<{k}>{v}</{k}>" for k, v in args.items())
+    envelope = (f'<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+                f's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+                f'<u:{action} xmlns:u="{service}">{body}</u:{action}></s:Body></s:Envelope>').encode()
+    req = urllib.request.Request(control, data=envelope, headers={
+        "Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": f'"{service}#{action}"'})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return r.read(64 * 1024).decode("utf-8", "replace")
+
+
+def dlna_volume(dev, cmd, value):
+    svc = next((s for s in dev.get("services", []) if "RenderingControl" in s["type"]), None)
+    if not svc:
+        raise Fail("у устройства нет управления громкостью по DLNA")
+    if cmd == "set_volume":
+        soap(svc["control"], svc["type"], "SetVolume", {"InstanceID": 0, "Channel": "Master", "DesiredVolume": int(value)})
+        return f"громкость {int(value)}"
+    if cmd == "mute":
+        soap(svc["control"], svc["type"], "SetMute", {"InstanceID": 0, "Channel": "Master", "DesiredMute": 1})
+        return "звук выключен"
+    out = soap(svc["control"], svc["type"], "GetVolume", {"InstanceID": 0, "Channel": "Master"})
+    m = re.search(r"<CurrentVolume>(\d+)</CurrentVolume>", out)
+    cur = int(m.group(1)) if m else 10
+    new = max(0, min(100, cur + (2 if cmd == "volume_up" else -2)))
+    soap(svc["control"], svc["type"], "SetVolume", {"InstanceID": 0, "Channel": "Master", "DesiredVolume": new})
+    return f"громкость {new}"
+
+
+SAMSUNG_KEYS = {"power_off": "KEY_POWER", "volume_up": "KEY_VOLUP", "volume_down": "KEY_VOLDOWN", "mute": "KEY_MUTE",
+                "channel_up": "KEY_CHUP", "channel_down": "KEY_CHDOWN"}
+
+
+def samsung(dev, cmd, value, data):
+    try:
+        from samsungtvws import SamsungTVWS
+    except ImportError:
+        raise Fail("библиотека samsungtvws не установлена")
+    secret = dev.setdefault("secret", {})
+    tv = SamsungTVWS(host=dev["ip"], port=8002, token=secret.get("token"), name="Puls", timeout=8)
+    try:
+        if cmd == "power_on":
+            msg = wol(dev.get("mac"), dev["ip"])
+            return msg + " (если ТВ в режиме ожидания, он включится через несколько секунд)"
+        if cmd == "pair" or cmd == "info":
+            info = tv.rest_device_info()
+            tv.open()
+            if tv.token and tv.token != secret.get("token"):
+                secret["token"] = tv.token
+            d = info.get("device", {})
+            return f"{d.get('name', 'Samsung')} {d.get('modelName', '')}, сопряжение есть"
+        if cmd in SAMSUNG_KEYS:
+            tv.send_key(SAMSUNG_KEYS[cmd])
+        elif cmd == "set_volume":
+            return dlna_volume(dev, cmd, value)
+        elif cmd == "set_channel":
+            for ch in str(int(value)):
+                tv.send_key(f"KEY_{ch}")
+                time.sleep(0.3)
+            tv.send_key("KEY_ENTER")
+        elif cmd == "key":
+            tv.send_key(value if str(value).startswith("KEY_") else "KEY_" + str(value).upper())
+        elif cmd == "apps":
+            apps = tv.app_list() or []
+            return [{"id": a.get("appId"), "name": a.get("name")} for a in apps]
+        elif cmd == "app":
+            app_id = value
+            apps = tv.app_list() or []
+            for a in apps:
+                if str(value).lower() in (a.get("name") or "").lower():
+                    app_id = a.get("appId")
+                    break
+            tv.run_app(app_id)
+            return f"запускаю {value}"
+        elif cmd == "toast":
+            raise Fail("Samsung не умеет показывать уведомления от сторонних программ")
+        else:
+            raise Fail(f"команда {cmd} не поддерживается для Samsung")
+        if tv.token and tv.token != secret.get("token"):
+            secret["token"] = tv.token
+        return "готово"
+    finally:
+        try:
+            tv.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def lg(dev, cmd, value, data):
+    try:
+        from pywebostv.connection import WebOSClient
+        from pywebostv.controls import ApplicationControl, InputControl, MediaControl, SystemControl, TvControl
+    except ImportError:
+        raise Fail("библиотека pywebostv не установлена")
+    if cmd == "power_on":
+        return wol(dev.get("mac"), dev["ip"]) + " (на ТВ LG должна быть включена опция «Включение по Wi-Fi/LAN»)"
+    secret = dev.setdefault("secret", {})
+    store = {"client_key": secret["client_key"]} if secret.get("client_key") else {}
+    last = None
+    for secure in (True, False):
+        try:
+            client = WebOSClient(dev["ip"], secure=secure)
+            client.connect()
+            break
+        except Exception as e:  # noqa: BLE001
+            last = e
+            client = None
+    if client is None:
+        raise Fail(f"нет связи с ТВ LG: {last}")
+    try:
+        for status in client.register(store, timeout=60):
+            if status == WebOSClient.PROMPTED:
+                print("puls-devices: подтвердите подключение на экране телевизора", file=sys.stderr)
+        if store.get("client_key"):
+            secret["client_key"] = store["client_key"]
+        media, system, tvc = MediaControl(client), SystemControl(client), TvControl(client)
+        if cmd in ("pair", "info"):
+            info = system.info()
+            return f"LG {info.get('modelName', '')}, сопряжение есть"
+        if cmd == "power_off":
+            system.power_off()
+        elif cmd == "volume_up":
+            media.volume_up()
+        elif cmd == "volume_down":
+            media.volume_down()
+        elif cmd == "set_volume":
+            media.set_volume(int(value))
+        elif cmd == "mute":
+            media.mute(True)
+        elif cmd == "channel_up":
+            tvc.channel_up()
+        elif cmd == "channel_down":
+            tvc.channel_down()
+        elif cmd == "set_channel":
+            ic = InputControl(client)
+            ic.connect_input()
+            for ch in str(int(value)):
+                getattr(ic, f"num_{ch}")()
+                time.sleep(0.3)
+            ic.ok()
+            ic.disconnect_input()
+        elif cmd == "key":
+            ic = InputControl(client)
+            ic.connect_input()
+            getattr(ic, str(value).lower())()
+            ic.disconnect_input()
+        elif cmd == "toast":
+            system.notify(str(value))
+        elif cmd == "apps":
+            return [{"id": a["id"], "name": a["title"]} for a in ApplicationControl(client).list_apps()]
+        elif cmd == "app":
+            appc = ApplicationControl(client)
+            apps = appc.list_apps()
+            app = next((a for a in apps if str(value).lower() in (a["id"].lower(), a["title"].lower())), None) \
+                or next((a for a in apps if str(value).lower() in a["title"].lower()), None)
+            if not app:
+                raise Fail(f"приложение «{value}» не найдено на ТВ")
+            appc.launch(app)
+            return f"запускаю {app['title']}"
+        else:
+            raise Fail(f"команда {cmd} не поддерживается для LG")
+        return "готово"
+    finally:
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def command(ref, cmd, value=None):
+    data = load()
+    dev = find(data, ref)
+    if cmd == "pair" and dev["id"] not in data["devices"]:  # сопряжение сразу сохраняет устройство
+        rec = {k: v for k, v in dev.items() if k != "saved"}
+        rec["added"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        data["devices"][dev["id"]] = rec
+        dev = rec
+    driver = dev.get("driver")
+    if cmd == "pair" and driver not in ("samsung", "lg"):
+        save_db(data)
+        return "сохранено; отдельное сопряжение этому устройству не нужно" + (
+            " (доступно включение по сети)" if dev.get("mac") else "")
+    if cmd == "power_on" and driver not in ("samsung", "lg"):
+        res = wol(dev.get("mac"), dev.get("ip"))
+    elif driver == "samsung":
+        res = samsung(dev, cmd, value, data)
+    elif driver == "lg":
+        res = lg(dev, cmd, value, data)
+    elif driver == "dlna" and cmd in ("set_volume", "volume_up", "volume_down", "mute"):
+        res = dlna_volume(dev, cmd, value)
+    elif cmd == "info":
+        res = public(dev)
+    else:
+        brand = dev.get("brand") or "этой марки"
+        raise Fail(f"управление устройствами {brand} пока не поддерживается (команда {cmd}). "
+                   "Поддерживаются Samsung, LG, DLNA-громкость и включение по сети")
+    if dev["id"] in data["devices"]:
+        if "secret" in dev:
+            data["devices"][dev["id"]]["secret"] = dev["secret"]
+        data["devices"][dev["id"]]["last_used"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    save_db(data)
+    return res
+
+
+# ---------- вывод ----------
+
+def out(obj, text=None):
+    if AS_JSON:
+        print(json.dumps(obj, ensure_ascii=False))
+    else:
+        print(text if text is not None else (obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False, indent=1)))
+
+
+def fmt(devs):
+    if not devs:
+        return "ничего нет"
+    lines = []
+    for d in devs:
+        lines.append(f"{d['id']}  {d.get('name')}  {d.get('ip')}  {d.get('brand') or '?'} {d.get('model') or ''}  "
+                     f"тип: {d.get('type')}  управление: {d.get('driver') or 'нет'}"
+                     + (f"  комната: {d['room']}" if d.get("room") else "") + ("  [сохранено]" if d.get("saved") else ""))
+    return "\n".join(lines)
+
+
+def main(argv):
+    global AS_JSON
+    if "--json" in argv:
+        AS_JSON = True
+        argv = [a for a in argv if a != "--json"]
+    opts = {}
+    rest = []
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--name", "--room", "--timeout") and i + 1 < len(argv):
+            opts[argv[i][2:]] = argv[i + 1]
+            i += 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    if not rest or rest[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd, args = rest[0], rest[1:]
+    if cmd == "scan":
+        found = scan(float(opts.get("timeout", 6)))
+        out({"found": found}, f"найдено устройств: {len(found)}\n" + fmt(found))
+    elif cmd == "list":
+        devs = [dict(public(d), saved=True) for d in load()["devices"].values()]
+        out({"devices": devs}, fmt(devs))
+    elif cmd == "found":
+        data = load()
+        devs = [dict(public(d), saved=d["id"] in data["devices"]) for d in data["found"]]
+        out({"found": devs, "scanned_at": data["scanned_at"]}, fmt(devs))
+    elif cmd == "save" and args:
+        data = load()
+        dev = find(data, args[0])
+        rec = dict(data["devices"].get(dev["id"], {}), **dev)
+        rec.pop("saved", None)
+        if opts.get("name"):
+            rec["name"] = opts["name"][:60]
+        if opts.get("room"):
+            rec["room"] = opts["room"][:40]
+        rec.setdefault("added", time.strftime("%Y-%m-%dT%H:%M:%S"))
+        data["devices"][dev["id"]] = rec
+        save_db(data)
+        out({"ok": True, "device": public(rec)}, f"сохранено: {rec['name']} ({rec['id']})")
+    elif cmd == "remove" and args:
+        data = load()
+        dev = find(data, args[0], allow_found=False)
+        data["devices"].pop(dev["id"], None)
+        save_db(data)
+        out({"ok": True}, f"удалено: {dev['name']}")
+    elif cmd == "pair" and args:
+        res = command(args[0], "pair")
+        out({"ok": True, "message": res}, res)
+    elif cmd == "cmd" and len(args) >= 2:
+        res = command(args[0], args[1], " ".join(args[2:]) or None)
+        out({"ok": True, "result": res}, res if isinstance(res, str) else json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        raise Fail("неверные аргументы, см. puls-devices --help")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Fail as e:
+        if AS_JSON:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        print(f"puls-devices: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:  # noqa: BLE001
+        if AS_JSON:
+            print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
+        print(f"puls-devices: ошибка: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""puls-pc: команды программе Пульса на компьютере хозяина (Windows).
+
+  puls-pc status                      подключена ли программа и что умеет
+  puls-pc list                        приложения на ПК, которые можно открыть
+  puls-pc open ПРИЛОЖЕНИЕ             открыть приложение (id или имя из list)
+  puls-pc url АДРЕС [--browser ИМЯ]   открыть ссылку
+  puls-pc media КЛАВИША               play_pause, next, prev, volume_up, volume_down, mute
+  puls-pc run ДЕЙСТВИЕ 'JSON'         напрямую: pc.open или pc.media
+
+Техника в доме (ТВ и т. п.) управляется не здесь, а командой puls-devices.
+"""
+import http.client
+import json
+import os
+import socket
+import sys
+
+SOCK = os.environ.get("PULS_AGENT_SOCK") or os.path.join(os.environ.get("HOME", "/home/puls"), ".puls-agent.sock")
+
+
+class UnixConn(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.path_ = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path_)
+
+
+def call(method, url, body=None):
+    try:
+        c = UnixConn(SOCK, 40)
+        c.request(method, url, body=json.dumps(body).encode() if body is not None else None,
+                  headers={"Content-Type": "application/json"})
+        return json.loads(c.getresponse().read().decode())
+    except OSError as e:
+        sys.exit(f"puls-pc: сервер Пульса недоступен ({e})")
+
+
+def run(action, args):
+    r = call("POST", "/run", {"action": action, "args": args})
+    if r.get("ok"):
+        res = r.get("result")
+        print(res if isinstance(res, str) else json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        sys.exit(f"puls-pc: {r.get('error')}")
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd = a[0]
+    if cmd in ("status", "list"):
+        st = call("GET", "/status")
+        cat = st.get("catalog") or {}
+        if cmd == "status":
+            ag = cat.get("agent") or {}
+            print(f"программа на ПК: {'подключена' if st.get('online') else 'не подключена'}"
+                  f"{', ' + ag.get('name', '') + ' ' + ag.get('version', '') if ag else ''}"
+                  f", последний раз на связи: {st.get('last_seen') or 'никогда'}")
+            return
+        apps = cat.get("pcApps") or []
+        print("\n".join(f"{x.get('id')}  {x.get('name')}" for x in apps) or "список приложений пуст (программа ещё не присылала)")
+    elif cmd == "open" and len(a) >= 2:
+        run("pc.open", {"app": " ".join(a[1:])})
+    elif cmd == "url" and len(a) >= 2:
+        args = {"url": a[1]}
+        if "--browser" in a:
+            i = a.index("--browser")
+            if i + 1 < len(a):
+                args["browser"] = a[i + 1]
+        run("pc.open", args)
+    elif cmd == "media" and len(a) == 2:
+        run("pc.media", {"key": a[1]})
+    elif cmd == "run" and len(a) >= 2:
+        try:
+            args = json.loads(a[2]) if len(a) > 2 else {}
+        except ValueError:
+            sys.exit("puls-pc: аргументы должны быть JSON")
+        run(a[1], args)
+    else:
+        sys.exit("puls-pc: неверные аргументы, см. puls-pc --help")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
