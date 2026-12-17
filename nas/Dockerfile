@@ -36,6 +36,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates git curl wget jq ripgrep python3 python3-pip python3-venv \
       openssh-client procps less nano unzip tzdata \
+      poppler-utils tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng \
  && rm -rf /var/lib/apt/lists/*
 
 # Чертежи: ezdxf (DXF: чтение, правка, создание) и matplotlib (картинки и PDF из чертежей).
@@ -43,6 +44,8 @@ RUN python3 -m venv /opt/pyenv \
  && /opt/pyenv/bin/pip install --no-cache-dir ezdxf matplotlib telethon \
       python-docx openpyxl python-pptx \
  || echo "Не удалось поставить библиотеки Python (ezdxf, telethon)"
+RUN /opt/pyenv/bin/pip install --no-cache-dir pypdf pymupdf pytesseract \
+ || echo "Не удалось поставить библиотеки для PDF"
 ENV PATH=/opt/pyenv/bin:/opt/libredwg/bin:$PATH
 COPY --from=libredwg /opt/libredwg /opt/libredwg
 # Ссылки в /usr/local/bin: команды DWG видны из любой оболочки, даже если PATH сброшен.
