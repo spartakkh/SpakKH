@@ -109,6 +109,17 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
       return;
     }
 
+    // Хозяин или уже приглашённый гость открыл ссылку-приглашение: не тратим её и не отдаём ИИ.
+    if ((isOwner || guest) && /^\/start\s+\S+/.test(text)) {
+      await send(
+        chatId,
+        isOwner
+          ? 'Это ссылка-приглашение для гостя. Вы хозяин, вам она не нужна, и она осталась неиспользованной: перешлите её человеку, которого приглашаете.'
+          : 'У вас уже есть доступ к Пульсу, просто напишите сообщение.'
+      );
+      return;
+    }
+
     if (!isOwner && !guest) {
       const uname = msg.from && msg.from.username ? '@' + msg.from.username : 'без имени';
       log(`telegram: чужой пользователь ${userId} (${uname})`);
