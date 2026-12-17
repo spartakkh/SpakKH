@@ -1,0 +1,72 @@
+# Сборка программы Пульса для Windows.
+# Запускается сама при изменениях в папке windows/ и вручную (Actions → Run workflow).
+# Результат: установщик Puls-Setup-<версия>.exe в разделе Releases и в артефактах запуска.
+name: Пульс для Windows
+
+on:
+  push:
+    branches: [main, puls-core, 'claude/**']
+    paths:
+      - 'windows/**'
+      - '.github/workflows/puls-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: windows/package-lock.json
+
+      - name: Установка зависимостей
+        run: npm ci
+
+      - name: Проверка кода
+        run: |
+          node --check src/main.js
+          node --check src/api.js
+          node --check src/config.js
+          node --check src/whisper.js
+          node --check src/preload.js
+          node --check src/chat.js
+          node --check src/orb.js
+          node --check src/markdown.js
+
+      - name: Сборка установщика
+        run: npm run dist
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Артефакт запуска
+        uses: actions/upload-artifact@v4
+        with:
+          name: Puls-Setup
+          path: windows/dist/*.exe
+          if-no-files-found: error
+
+      - name: Выпуск в Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="puls-windows-v${VERSION}"
+          FILE=$(ls dist/*.exe | head -1)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --clobber
+          else
+            gh release create "$TAG" "$FILE" --target "$GITHUB_SHA" \
+              --title "Пульс для Windows ${VERSION}" \
+              --notes "Установщик программы Пульса для Windows. Скачайте файл Puls-Setup-${VERSION}.exe ниже и запустите. Инструкция: windows/README.md"
+          fi
