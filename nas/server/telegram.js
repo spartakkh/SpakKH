@@ -10,7 +10,32 @@ const path = require('node:path');
 
 const MAX_MESSAGE = 4000; // лимит Телеграма 4096 символов, оставляем запас
 
-function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version }) {
+function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version, inboxDir }) {
+  const fileBase = `${apiBase || 'https://api.telegram.org'}/file/bot${token}`;
+  const MAX_FILE = 20 * 1024 * 1024; // больше Телеграм ботам не отдаёт
+
+  // Скачивает файл из сообщения в папку «входящие» и возвращает путь.
+  async function downloadFile(fileId, wantedName) {
+    const info = await call('getFile', { file_id: fileId });
+    if (!info.file_path) throw new Error('Телеграм не отдал файл');
+    const res = await fetch(`${fileBase}/${info.file_path}`, { signal: AbortSignal.timeout(120000) });
+    if (!res.ok) throw new Error(`скачивание: HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    const day = new Date().toISOString().slice(0, 10);
+    const dir = path.join(inboxDir, day);
+    fs.mkdirSync(dir, { recursive: true });
+    const safe = (wantedName || path.basename(info.file_path))
+      .replace(/[\/\\:*?"<>|\x00-\x1f]/g, '_')
+      .replace(/^\.+/, '_')
+      .slice(0, 120) || 'file';
+    let target = path.join(dir, safe);
+    for (let i = 2; fs.existsSync(target); i++) {
+      const ext = path.extname(safe);
+      target = path.join(dir, `${path.basename(safe, ext)} (${i})${ext}`);
+    }
+    fs.writeFileSync(target, buf);
+    return { path: target, size: buf.length };
+  }
   let botName = '';
   const api = `${apiBase || 'https://api.telegram.org'}/bot${token}`;
   const allowed = new Set(allowedIds.map(String));
@@ -205,8 +230,37 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
       await send(chatId, child ? 'Останавливаю.' : 'Сейчас ничего не выполняется.');
       return;
     }
-    if (!text) {
-      await send(chatId, 'Пока я понимаю только текст. Голосовые добавим позже.');
+    // Файл (документ или фото): сохраняем во «входящие» и говорим Пульсу, где он лежит.
+    let prompt = text;
+    const doc = msg.document || (Array.isArray(msg.photo) && msg.photo.length ? msg.photo[msg.photo.length - 1] : null);
+    if (doc) {
+      if (!isOwner) {
+        await send(chatId, 'Файлы может присылать только хозяин.');
+        return;
+      }
+      if (!inboxDir) {
+        await send(chatId, 'Приём файлов не настроен.');
+        return;
+      }
+      if (doc.file_size && doc.file_size > MAX_FILE) {
+        await send(chatId, 'Файл больше 20 МБ: Телеграм не даёт ботам скачивать такие. Положите его на NAS и скажите Пульсу путь.');
+        return;
+      }
+      try {
+        const name = msg.document ? msg.document.file_name : `photo-${Date.now()}.jpg`;
+        const saved = await downloadFile(doc.file_id, name);
+        if (audit) audit.write({ ev: 'tg_file', path: saved.path, size: saved.size });
+        prompt =
+          (text || 'Посмотри этот файл и коротко скажи, что в нём.') +
+          `\n\n[Хозяин прислал файл через Телеграм. Он сохранён: ${saved.path} (${Math.round(saved.size / 1024)} КБ)]`;
+      } catch (err) {
+        log('telegram: не удалось скачать файл:', err.message);
+        await send(chatId, `Не удалось получить файл: ${err.message}`);
+        return;
+      }
+    }
+    if (!prompt) {
+      await send(chatId, 'Пока я понимаю текст, документы и фото. Голосовые добавим позже.');
       return;
     }
     if (busy.has(chatId)) {
@@ -227,7 +281,7 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
 
     await new Promise((resolve) => {
       const user = isOwner ? undefined : { role: 'guest', id: guest.id, name: guest.name };
-      const child = runClaude({ message: text, sessionId, source: isOwner ? 'telegram' : 'telegram-guest', user }, (ev) => {
+      const child = runClaude({ message: prompt, sessionId, source: isOwner ? 'telegram' : 'telegram-guest', user }, (ev) => {
         if (ev.type === 'session') {
           sessions[chatId] = ev.session_id;
           saveSessions();
