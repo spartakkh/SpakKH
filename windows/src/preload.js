@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('puls', {
   minimize: () => ipcRenderer.send('chat:minimize'),
   // голос
   transcribe: (audio, model, lang) => ipcRenderer.invoke('voice:transcribe', audio, model, lang),
+  transcribeServer: (bytes, mime) => ipcRenderer.invoke('voice:stt', bytes, mime),
+  ttsServer: (text, lang) => ipcRenderer.invoke('voice:tts', text, lang),
   voiceState: (v) => ipcRenderer.send('voice:state', v),
   voiceLevel: (l) => ipcRenderer.send('voice:level', l),
   // сфера

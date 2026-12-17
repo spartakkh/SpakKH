@@ -27,8 +27,8 @@
 
 1. **Zero Trust → Settings → Custom Pages**: скопируйте **Team domain**
    (вида `имя.cloudflareaccess.com`).
-2. **Zero Trust → Access → Applications** → ваше приложение puls.pulsfin.com → **Overview**
-   (или **Configure → Additional settings**): скопируйте **Application Audience (AUD) Tag**.
+2. **Zero Trust → Access controls → Applications** → приложение с puls.pulsfin.com →
+   **Additional settings → AUD tag**: скопируйте **Application Audience (AUD) Tag**.
 3. В `.env` впишите:
    ```
    CF_ACCESS_TEAM_DOMAIN=имя.cloudflareaccess.com
@@ -42,10 +42,11 @@
 
 В панели Cloudflare выберите домен **pulsfin.com**:
 
-1. **Security → Bots → Bot Fight Mode**: включить.
-2. **Security → WAF → Rate limiting rules → Create rule**:
+1. **Security → Settings → Bot Fight Mode** (в старом виде Security → Bots): включить.
+2. **Security → Security rules → строка Rate limiting rules → Create rule** (в старом виде Security → WAF):
    - Name: `puls-flood`
-   - If incoming requests match: Field `Hostname` equals `puls.pulsfin.com`
+   - If incoming requests match: Field `URI Path`, Operator `wildcard`, Value `/api/*`
+     (на бесплатном тарифе Hostname выбрать нельзя; страницы NAS используют `/webapi/` и не попадают под правило)
    - Same characteristics: IP
    - When rate exceeds: 100 requests per 10 seconds (на бесплатном тарифе период 10 секунд)
    - Then: **Block**, на 10 секунд. Deploy.

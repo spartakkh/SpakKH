@@ -74,7 +74,7 @@ function accessHeaders() {
 }
 
 // Один запрос. onChunk (необязательно) получает кусочки ответа по мере прихода.
-function request({ method = 'GET', path, body, headers = {}, auth = true, onChunk, signal }) {
+function request({ method = 'GET', path, body, raw, rawType, binary = false, headers = {}, auth = true, onChunk, signal }) {
   return new Promise((resolve, reject) => {
     const url = baseUrl() + path;
     if (!/^https?:\/\//.test(url)) return reject(new Error('Не задан адрес Пульса в настройках'));
@@ -94,6 +94,7 @@ function request({ method = 'GET', path, body, headers = {}, auth = true, onChun
     const all = { ...accessHeaders(), ...headers };
     if (auth) all.Authorization = 'Bearer ' + config.get('token');
     if (body !== undefined) all['Content-Type'] = 'application/json';
+    if (raw !== undefined) all['Content-Type'] = rawType || 'application/octet-stream';
     for (const [k, v] of Object.entries(all)) req.setHeader(k, v);
 
     let settled = false;
@@ -126,7 +127,8 @@ function request({ method = 'GET', path, body, headers = {}, auth = true, onChun
       res.on('end', () => {
         if (settled) return;
         settled = true;
-        const text = Buffer.concat(chunks).toString('utf8');
+        const buf = Buffer.concat(chunks);
+        const text = binary && status === 200 ? '' : buf.toString('utf8');
         let json = null;
         try {
           json = text ? JSON.parse(text) : null;
@@ -134,13 +136,14 @@ function request({ method = 'GET', path, body, headers = {}, auth = true, onChun
           /* не JSON */
         }
         const ra = res.headers['retry-after'];
-        resolve({ status, json, text, type, retryAfter: Array.isArray(ra) ? ra[0] : ra });
+        resolve({ status, json, text, type, buf, retryAfter: Array.isArray(ra) ? ra[0] : ra });
       });
       res.on('error', fail);
     });
     req.on('error', (err) => fail(new Error(humanNetError(err))));
     if (signal) signal.addEventListener('abort', () => req.abort(), { once: true });
     if (body !== undefined) req.write(JSON.stringify(body));
+    if (raw !== undefined) req.write(raw);
     req.end();
   });
 }
@@ -206,6 +209,25 @@ async function chat({ message, sessionId, onEvent, signal }) {
   if (!finished) onEvent({ type: 'error', message: 'Связь оборвалась до конца ответа' });
 }
 
+// Голос на сервере Пульса (ядро 0.9.6+): распознавание и озвучка без ключей на ПК.
+async function voiceStt(audio, mime, lang) {
+  const headers = {};
+  if (lang === 'ru' || lang === 'en') headers['X-Puls-Lang'] = lang;
+  const r = await request({ method: 'POST', path: '/api/voice/stt', raw: Buffer.from(audio), rawType: mime || 'audio/webm', headers });
+  const e = checkReply(r);
+  if (e) throw e;
+  if (r.status !== 200) throw new ServerError((r.json && r.json.error) || `Код ${r.status}`, r.status === 404 || r.status === 503 ? 'NO_VOICE' : 'VOICE');
+  return String((r.json && r.json.text) || '').trim();
+}
+
+async function voiceTts(text, lang) {
+  const r = await request({ method: 'POST', path: '/api/voice/tts', body: { text, lang }, binary: true });
+  const e = checkReply(r);
+  if (e) throw e;
+  if (r.status !== 200) throw new ServerError((r.json && r.json.error) || `Код ${r.status}`, 'VOICE');
+  return r.buf;
+}
+
 async function stop(sessionId) {
   if (!sessionId) return;
   await request({ method: 'POST', path: '/api/stop', body: { session_id: sessionId } }).catch(() => {});
@@ -252,4 +274,4 @@ async function logoutAccess() {
   await ses().clearStorageData({ storages: ['cookies'] });
 }
 
-module.exports = { health, status, chat, stop, login, logoutAccess, AccessError, isAllowedUrl, OFFICIAL_URL };
+module.exports = { health, status, chat, stop, voiceStt, voiceTts, login, logoutAccess, AccessError, isAllowedUrl, OFFICIAL_URL };

@@ -38,10 +38,27 @@ RUN apt-get update \
       openssh-client procps less nano unzip tzdata \
  && rm -rf /var/lib/apt/lists/*
 
+# PDF, распознавание сканов (рус/англ) и LibreOffice без интерфейса для документов Office.
+# Если что-то не поставится, сборка не падает: Пульс просто будет без этих инструментов.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      poppler-utils tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng \
+      libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
+      fonts-dejavu fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
+ ; rm -rf /var/lib/apt/lists/*
+
 # Чертежи: ezdxf (DXF: чтение, правка, создание) и matplotlib (картинки и PDF из чертежей).
 RUN python3 -m venv /opt/pyenv \
  && /opt/pyenv/bin/pip install --no-cache-dir ezdxf matplotlib telethon \
+      python-docx openpyxl python-pptx \
  || echo "Не удалось поставить библиотеки Python (ezdxf, telethon)"
+RUN /opt/pyenv/bin/pip install --no-cache-dir pypdf pymupdf pytesseract pandas xlrd odfpy pillow \
+ || echo "Не удалось поставить библиотеки для PDF и таблиц"
+# Голос: edge-tts (озвучка) и faster-whisper (распознавание прямо на NAS, без интернета).
+RUN /opt/pyenv/bin/pip install --no-cache-dir edge-tts \
+ || echo "Не удалось поставить edge-tts"
+RUN /opt/pyenv/bin/pip install --no-cache-dir faster-whisper \
+ || echo "Не удалось поставить faster-whisper (останется распознавание через Groq/OpenAI)"
 ENV PATH=/opt/pyenv/bin:/opt/libredwg/bin:$PATH
 COPY --from=libredwg /opt/libredwg /opt/libredwg
 # Ссылки в /usr/local/bin: команды DWG видны из любой оболочки, даже если PATH сброшен.
@@ -72,6 +89,7 @@ COPY tools/ /usr/local/bin/
 COPY config/managed-settings.json /etc/claude-code/managed-settings.json
 RUN chmod 755 /opt/puls/entrypoint.sh /usr/local/bin/puls-login /usr/local/bin/ask-ai \
       /usr/local/bin/tg-bot /usr/local/bin/tg-login /usr/local/bin/puls-guard \
+      /usr/local/bin/ms365 /usr/local/bin/puls-voice \
  && chmod 644 /etc/claude-code/managed-settings.json \
  && chown -R root:root /opt/puls /etc/claude-code
 

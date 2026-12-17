@@ -22,6 +22,8 @@ const DEFAULTS = {
   skin: 'plasma',
   ttsVoice: '',
   ttsRate: 1,
+  voiceEngine: 'server', // server: распознаёт ядро на NAS; local: Whisper на этом ПК
+  ttsEngine: 'server',   // server: голос Пульса с NAS; windows: голоса Windows
   voiceModel: 'small',  // base | small | medium
   voiceLang: 'auto',    // auto | ru | en
   voiceAutoSend: true,

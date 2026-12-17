@@ -381,29 +381,47 @@ async function finishRecording(chunks, heard) {
   info.textContent = 'Распознаю речь…';
   try {
     const blob = new Blob(chunks, { type: 'audio/webm' });
-    const decodeCtx = new AudioContext({ sampleRate: 16000 });
-    const audioBuf = await decodeCtx.decodeAudioData(await blob.arrayBuffer());
-    decodeCtx.close();
-    const pcm = audioBuf.getChannelData(0);
-    const res = await puls.transcribe(pcm);
+    let res = null;
+    if (settings.voiceEngine !== 'local') {
+      res = await puls.transcribeServer(new Uint8Array(await blob.arrayBuffer()), 'audio/webm');
+      if (!res.ok && !res.fallback) throw new Error(res.error);
+      if (!res.ok) {
+        info.textContent = 'Сервер не распознал речь, распознаю на этом компьютере…';
+        res = null;
+      }
+    }
+    if (!res) res = await transcribeLocal(blob);
     if (!res.ok) throw new Error(res.error);
-    info.classList.add('hidden');
-    if (!res.text) {
-      info.textContent = 'Не разобрал слов. Попробуйте ещё раз.';
-      info.classList.remove('hidden');
-      setTimeout(() => info.classList.add('hidden'), 3000);
-      return;
-    }
-    if (settings.voiceAutoSend) send(res.text);
-    else {
-      input.value = (input.value ? input.value + ' ' : '') + res.text;
-      autosize();
-      input.focus();
-    }
+    handleTranscript(res.text);
   } catch (err) {
     puls.voiceState('idle');
     info.textContent = err.message;
+    info.classList.remove('hidden');
     setTimeout(() => info.classList.add('hidden'), 6000);
+  }
+}
+
+async function transcribeLocal(blob) {
+  const decodeCtx = new AudioContext({ sampleRate: 16000 });
+  const audioBuf = await decodeCtx.decodeAudioData(await blob.arrayBuffer());
+  decodeCtx.close();
+  return puls.transcribe(audioBuf.getChannelData(0));
+}
+
+function handleTranscript(text) {
+  const info = $('voiceInfo');
+  info.classList.add('hidden');
+  if (!text) {
+    info.textContent = 'Не разобрал слов. Попробуйте ещё раз.';
+    info.classList.remove('hidden');
+    setTimeout(() => info.classList.add('hidden'), 3000);
+    return;
+  }
+  if (settings.voiceAutoSend) send(text);
+  else {
+    input.value = (input.value ? input.value + ' ' : '') + text;
+    autosize();
+    input.focus();
   }
 }
 
@@ -419,10 +437,55 @@ puls.onVoiceToggle(toggleVoice);
 
 // ---------- озвучка ответов ----------
 
-function speak(text) {
+let audioEl = null;
+async function speak(text) {
   const plain = md.plain(text);
-  if (!plain || !window.speechSynthesis) return;
+  if (!plain) return;
   const ru = /[а-яё]/i.test(plain);
+  if (settings.ttsEngine !== 'windows') {
+    const r = await puls.ttsServer(plain, ru ? 'ru' : 'en');
+    if (r.ok) return playMp3(r.audio);
+  }
+  speakWindows(plain, ru);
+}
+
+function playMp3(bytes) {
+  stopSpeaking();
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }));
+  audioEl = new Audio(url);
+  audioEl.playbackRate = Number(settings.ttsRate) || 1;
+  const ctx = new AudioContext();
+  const src = ctx.createMediaElementSource(audioEl);
+  const an = ctx.createAnalyser();
+  an.fftSize = 512;
+  src.connect(an);
+  an.connect(ctx.destination);
+  const buf = new Float32Array(an.fftSize);
+  let timer = null;
+  const done = () => {
+    clearInterval(timer);
+    puls.voiceLevel(0);
+    puls.voiceState('idle');
+    URL.revokeObjectURL(url);
+    ctx.close();
+    audioEl = null;
+  };
+  audioEl.onplay = () => {
+    puls.voiceState('speaking');
+    // шар пульсирует по громкости речи
+    timer = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (const v of buf) sum += v * v;
+      puls.voiceLevel(Math.min(1, Math.sqrt(sum / buf.length) * 6));
+    }, 60);
+  };
+  audioEl.onended = audioEl.onerror = audioEl.onpause = done;
+  audioEl.play().catch(done);
+}
+
+function speakWindows(plain, ru) {
+  if (!window.speechSynthesis) return;
   const voices = speechSynthesis.getVoices();
   const chosen = settings.ttsVoice && voices.find((v) => v.name === settings.ttsVoice);
   const voice = chosen || voices.find((v) => v.lang.toLowerCase().startsWith(ru ? 'ru' : 'en'));
@@ -447,6 +510,7 @@ function speak(text) {
 }
 
 function stopSpeaking() {
+  if (audioEl) audioEl.pause();
   if (window.speechSynthesis && speechSynthesis.speaking) {
     speechSynthesis.cancel();
     puls.voiceState('idle');
@@ -466,6 +530,8 @@ async function loadSettings() {
   $('sCfSecret').value = '';
   $('sCfHint').textContent = settings.cfClientSecret ? 'Секрет сохранён.' : '';
   $('sModel').value = settings.voiceModel;
+  $('sEngine').value = settings.voiceEngine;
+  $('sTtsEngine').value = settings.ttsEngine;
   $('sLang').value = settings.voiceLang;
   $('sAutoSend').checked = settings.voiceAutoSend;
   $('sSpeak').checked = settings.speak;
@@ -554,6 +620,8 @@ $('btnSave').onclick = async () => {
     cfClientId: $('sCfId').value.trim(),
     cfClientSecret: $('sCfSecret').value.trim(),
     voiceModel: $('sModel').value,
+    voiceEngine: $('sEngine').value,
+    ttsEngine: $('sTtsEngine').value,
     voiceLang: $('sLang').value,
     voiceAutoSend: $('sAutoSend').checked,
     speak: $('sSpeak').checked,

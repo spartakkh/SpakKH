@@ -524,6 +524,34 @@ ipcMain.handle('voice:transcribe', async (e, audio, model, lang) => {
   }
 });
 
+// Распознавание на сервере; если сервер не умеет или недоступен, на этом ПК.
+ipcMain.handle('voice:stt', async (e, bytes, mime) => {
+  state.voice = 'transcribing';
+  pushState();
+  try {
+    const text = await api.voiceStt(bytes, mime, config.get('voiceLang'));
+    return { ok: true, text };
+  } catch (err) {
+    if (['TOKEN', 'LIMIT'].includes(err.code)) {
+      handleServerError(err);
+      return { ok: false, error: err.message };
+    }
+    return { ok: false, fallback: true, error: err.message };
+  } finally {
+    state.voice = 'idle';
+    pushState();
+  }
+});
+
+ipcMain.handle('voice:tts', async (e, text, lang) => {
+  try {
+    const buf = await api.voiceTts(String(text).slice(0, 4000), lang);
+    return { ok: true, audio: new Uint8Array(buf) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
 ipcMain.on('voice:state', (e, v) => {
   state.voice = v;
   pushState();

@@ -74,7 +74,14 @@
 
     <fieldset>
       <legend>Голос</legend>
-      <label>Модель распознавания
+      <label>Где распознавать речь
+        <select id="sEngine">
+          <option value="server">На сервере Пульса (быстро, ничего не скачивать)</option>
+          <option value="local">На этом компьютере (Whisper, работает без сервера)</option>
+        </select>
+        <small>Если сервер не сможет, программа сама распознает на компьютере.</small>
+      </label>
+      <label>Модель для этого компьютера
         <select id="sModel">
           <option value="base">Быстрая (base, ~80 МБ)</option>
           <option value="small">Сбалансированная (small, ~250 МБ)</option>
@@ -91,7 +98,13 @@
       </label>
       <label class="row"><input id="sAutoSend" type="checkbox"> Отправлять сразу после распознавания</label>
       <label class="row"><input id="sSpeak" type="checkbox"> Озвучивать ответы Пульса</label>
-      <label>Голос озвучки
+      <label>Чей голос
+        <select id="sTtsEngine">
+          <option value="server">Голос Пульса с сервера (естественный)</option>
+          <option value="windows">Голоса Windows</option>
+        </select>
+      </label>
+      <label>Голос Windows
         <select id="sVoice"><option value="">Выбирать сам (русский или английский)</option></select>
       </label>
       <label>Скорость речи: <span id="sRateVal"></span>
