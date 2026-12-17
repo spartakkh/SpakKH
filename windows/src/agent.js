@@ -30,6 +30,7 @@ function createAgent({ canRun, onAction }) {
     try {
       let result;
       if (task.action === 'pc.open') result = await pcapps.open(args, { fromPuls: true });
+      else if (task.action === 'pc.search') result = pcapps.search(args, { fromPuls: true });
       else if (task.action === 'pc.media') result = pcapps.media(args.key, args.times);
       else if (task.action === 'pc.catalog') result = pcapps.catalog();
       else throw new Error(`Программа на ПК не умеет «${task.action}»`);

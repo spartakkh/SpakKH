@@ -281,7 +281,79 @@
 
   let pcExe = '';
 
+  async function loadMedia(list) {
+    const items = list || (await puls.media.list());
+    const box = $('mediaList');
+    box.innerHTML = '';
+    const sel = $('mediaSearchSvc');
+    const keep = sel.value;
+    sel.innerHTML = '';
+    for (const m of items) {
+      const row = el('div', 'media-row');
+      const left = el('div');
+      left.appendChild(el('div', '', m.name));
+      const st = m.drm
+        ? '🔒 Фильмы открываются в браузере: войдите там один раз'
+        : m.signedIn === true
+          ? '✅ Вход выполнен'
+          : m.signedIn === false
+            ? '⚪ Вход не выполнен'
+            : '';
+      left.appendChild(el('div', 'st', st));
+      row.appendChild(left);
+      if (!m.drm) {
+        const where = el('select');
+        for (const [v, t] of [['player', 'Плеер Пульса'], ['browser', 'Браузер']]) {
+          const o = el('option', '', t);
+          o.value = v;
+          where.appendChild(o);
+        }
+        where.value = m.where;
+        where.title = 'Где открывать';
+        where.onchange = async () => loadMedia(await puls.media.where(m.id, where.value));
+        row.appendChild(where);
+      } else row.appendChild(el('span'));
+      if (m.canLogin) {
+        row.appendChild(btn(m.signedIn ? 'Открыть' : 'Войти', async () => {
+          if (m.signedIn) await puls.pc.open({ app: m.id });
+          else {
+            const r = await puls.media.login(m.id);
+            $('mediaInfo').textContent = r.ok ? r.data : r.error;
+            // после входа обновим статус
+            setTimeout(() => loadMedia(), 20000);
+          }
+        }));
+        row.appendChild(m.signedIn ? btn('Выйти', async () => {
+          if (!confirm(`Выйти из «${m.name}» в программе?`)) return;
+          await puls.media.logout(m.id);
+          loadMedia();
+        }) : el('span'));
+      } else {
+        row.appendChild(btn('Открыть', () => puls.pc.open({ app: m.id })));
+        row.appendChild(el('span'));
+      }
+      box.appendChild(row);
+      if (m.canSearch) {
+        const o = el('option', '', m.name);
+        o.value = m.id;
+        sel.appendChild(o);
+      }
+    }
+    if (keep) sel.value = keep;
+  }
+
+  $('mediaSearchGo').onclick = async () => {
+    const q = $('mediaSearchQ').value.trim();
+    if (!q) return;
+    const r = await puls.media.search($('mediaSearchSvc').value, q);
+    $('mediaInfo').textContent = r.ok ? r.data : r.error;
+  };
+  $('mediaSearchQ').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('mediaSearchGo').click();
+  });
+
   async function loadPc(view) {
+    loadMedia();
     const v = view || (await puls.pc.view());
     const sel = $('pcBrowser');
     sel.innerHTML = '';

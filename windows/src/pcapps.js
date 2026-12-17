@@ -7,14 +7,16 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { shell } = require('electron');
+const { shell, app: electronApp } = require('electron');
 const config = require('./config');
+const mediaSvc = require('./media');
 
 const BUILTIN = [
   { id: 'yandex-music', name: 'Яндекс Музыка', url: 'https://music.yandex.ru', protocol: 'yandexmusic://' },
   { id: 'kinopoisk', name: 'Кинопоиск', url: 'https://hd.kinopoisk.ru' },
   { id: 'youtube', name: 'YouTube', url: 'https://www.youtube.com' },
   { id: 'youtube-music', name: 'YouTube Music', url: 'https://music.youtube.com' },
+  { id: 'vk-music', name: 'VK Музыка', url: 'https://vk.com/audio' },
   { id: 'vk-video', name: 'VK Видео', url: 'https://vkvideo.ru' },
   { id: 'okko', name: 'Okko', url: 'https://okko.tv' },
   { id: 'ivi', name: 'Иви', url: 'https://www.ivi.ru' },
@@ -107,8 +109,12 @@ async function open({ app, url, browser }, { fromPuls = false } = {}) {
     spawn(a.exe, [], { detached: true, stdio: 'ignore', cwd: path.dirname(a.exe) }).unref();
     return `Запустил ${a.name}`;
   }
+  // Медиасервисы со входом открываются в «Плеере Пульса» (если не выбран браузер).
+  if (mediaSvc.find(a.id) && !browser && whereFor(a.id) === 'player' && !useDesktop(b0(a.id))) {
+    return mediaSvc.open(a.id, { openBrowser: (u) => openUrl(u) });
+  }
   const b = BUILTIN.find((x) => x.id === a.id);
-  if (b && b.protocol && !browser && config.get('pcPreferDesktop') !== false) {
+  if (!browser && useDesktop(b)) {
     // Если установлено приложение (например Яндекс Музыка), откроется оно.
     try {
       await shell.openExternal(b.protocol);
@@ -132,6 +138,35 @@ function media(key, times = 1) {
   spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script], { stdio: 'ignore', windowsHide: true });
   const names = { play_pause: 'Пауза/воспроизведение', next: 'Следующий трек', prev: 'Предыдущий трек', volume_up: 'Громче', volume_down: 'Тише', mute: 'Звук вкл/выкл', stop: 'Стоп' };
   return names[key];
+}
+
+// Установлено ли настольное приложение сервиса (например Яндекс Музыка) и хотим ли его.
+function useDesktop(b) {
+  if (!b || !b.protocol || config.get('pcPreferDesktop') === false) return false;
+  try {
+    return Boolean(electronApp.getApplicationNameForProtocol(b.protocol));
+  } catch {
+    return false;
+  }
+}
+
+function b0(id) {
+  return BUILTIN.find((x) => x.id === id);
+}
+
+function whereFor(id) {
+  const m = config.get('mediaWhere') || {};
+  return m[id] || 'player';
+}
+
+// Найти и открыть в сервисе: «включи Нирвану в Яндекс Музыке».
+function search({ app, query, browser }, { fromPuls = false } = {}) {
+  const a = find(app);
+  if (!a) throw new Error(`Нет сервиса «${app}»`);
+  if (fromPuls && !a.enabled) throw new Error(`«${a.name}» не включено для Пульса в программе на ПК`);
+  if (!mediaSvc.find(a.id)) throw new Error(`В «${a.name}» поиск не поддерживается`);
+  const where = browser ? 'browser' : whereFor(a.id);
+  return mediaSvc.open(a.id, { query, where, openBrowser: (u) => openUrl(u, browser) });
 }
 
 function addCustom({ name, url, exe }) {
@@ -163,8 +198,9 @@ function catalog() {
     pcApps: list().filter((a) => a.enabled).map((a) => ({ id: a.id, name: a.name })),
     browsers: browsers().map((b) => ({ id: b.id, name: b.name })),
     mediaKeys: Object.keys(MEDIA_KEYS),
+    searchable: list().filter((a) => a.enabled && mediaSvc.find(a.id) && mediaSvc.find(a.id).search).map((a) => a.id),
     anyUrl: Boolean(config.get('pcAllowAnyUrl')),
   };
 }
 
-module.exports = { list, browsers, open, media, addCustom, removeCustom, setEnabled, catalog, MEDIA_KEYS };
+module.exports = { list, browsers, open, search, whereFor, media, addCustom, removeCustom, setEnabled, catalog, MEDIA_KEYS };

@@ -167,6 +167,18 @@
       <select id="pcBrowser"></select>
     </label>
     <fieldset>
+      <legend>Аккаунты: Яндекс Музыка, VK, YouTube, Кинопоиск…</legend>
+      <small>Нажмите «Войти» и войдите на странице сервиса как обычно. Вход запомнится в «Плеере Пульса»,
+        и Пульс сможет включать вашу музыку и видео. Пароли программа не видит и не хранит.</small>
+      <div id="mediaList" class="applist"></div>
+      <div class="btn-row">
+        <select id="mediaSearchSvc"></select>
+        <input id="mediaSearchQ" type="text" placeholder="Что найти: исполнитель, фильм…" style="flex:1">
+        <button id="mediaSearchGo" type="button">Найти</button>
+      </div>
+      <div id="mediaInfo" class="muted"></div>
+    </fieldset>
+    <fieldset>
       <legend>Приложения и сайты</legend>
       <small>Галочка: Пульс может открыть это по вашей просьбе («включи Кинопоиск»). Кнопка ▶ открывает сразу.</small>
       <div id="pcApps" class="applist"></div>

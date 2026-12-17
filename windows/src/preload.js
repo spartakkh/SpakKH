@@ -61,6 +61,14 @@ contextBridge.exposeInMainWorld('puls', {
     remove: (id) => ipcRenderer.invoke('pc:remove', id),
     pickExe: () => ipcRenderer.invoke('pc:pickExe'),
   },
+  // аккаунты медиасервисов и плеер Пульса
+  media: {
+    list: () => ipcRenderer.invoke('media:list'),
+    login: (id) => ipcRenderer.invoke('media:login', id),
+    logout: (id) => ipcRenderer.invoke('media:logout', id),
+    where: (id, where) => ipcRenderer.invoke('media:where', id, where),
+    search: (id, query) => ipcRenderer.invoke('media:search', id, query),
+  },
   // варианты аномалии
   listSkins: () => ipcRenderer.invoke('skins:list'),
   selectSkin: (id) => ipcRenderer.invoke('skins:select', id),

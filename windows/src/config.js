@@ -24,6 +24,7 @@ const DEFAULTS = {
   pcBrowser: 'default',
   pcAllowAnyUrl: false,
   pcPreferDesktop: true,
+  mediaWhere: {},
   agentEnabled: true,
   skin: 'plasma',
   ttsVoice: '',

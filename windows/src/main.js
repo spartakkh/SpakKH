@@ -11,6 +11,7 @@ const config = require('./config');
 const api = require('./api');
 const skins = require('./skins');
 const pcapps = require('./pcapps');
+const media = require('./media');
 const { createAgent } = require('./agent');
 
 const ASSETS = path.join(__dirname, '..', 'assets');
@@ -595,6 +596,15 @@ ipcMain.handle('pc:remove', (e, id) => {
   pcapps.removeCustom(id);
   return pcChanged();
 });
+ipcMain.handle('media:list', () => media.list({ openIn: config.get('mediaWhere') }));
+ipcMain.handle('media:login', (e, id) => wrap(async () => media.login(id)));
+ipcMain.handle('media:logout', (e, id) => wrap(() => media.logout(id)));
+ipcMain.handle('media:where', (e, id, where) => {
+  config.set({ mediaWhere: { ...(config.get('mediaWhere') || {}), [id]: where === 'browser' ? 'browser' : 'player' } });
+  return media.list({ openIn: config.get('mediaWhere') });
+});
+ipcMain.handle('media:search', (e, id, query) => wrap(async () => pcapps.search({ app: id, query })));
+
 ipcMain.handle('pc:pickExe', async () => {
   const r = await dialog.showOpenDialog(chatWin, {
     title: 'Выберите программу',
