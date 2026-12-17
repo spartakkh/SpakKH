@@ -14,7 +14,7 @@ const { createTelegramBot } = require('./telegram');
 const security = require('./security');
 const { createUsers } = require('./users');
 
-const VERSION = '0.8.2';
+const VERSION = '0.9.0';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -218,11 +218,14 @@ function detectTools() {
   const dwgBin = ['/usr/local/bin/dwg2dxf', '/opt/libredwg/bin/dwg2dxf'].find((f) => fs.existsSync(f));
   const dwg = dwgBin ? has('sh', ['-c', `${dwgBin} --version 2>&1 || true`]) || dwgBin : '';
   const ezdxf = has('python3', ['-c', 'import ezdxf; print(ezdxf.__version__)']);
+  const office = has('python3', ['-c', 'import docx, openpyxl, pptx; print("ok")']);
   return [
     `Версия Пульса: ${VERSION}.`,
     dwg ? `DWG доступен: dwg2dxf и dxf2dwg установлены (${dwg}).` : 'DWG недоступен: LibreDWG не установлен.',
     ezdxf ? `DXF доступен: ezdxf ${ezdxf} установлен.` : 'DXF недоступен: ezdxf не установлен.',
-  ].join('\n');
+    office ? 'Word, Excel, PowerPoint: python-docx, openpyxl, python-pptx установлены.' : 'Библиотеки для Word, Excel, PowerPoint не установлены.',
+    fs.existsSync('/usr/local/bin/ms365') ? 'Microsoft 365: команда ms365 есть (подключён ли аккаунт: ms365 status).' : '',
+  ].filter(Boolean).join('\n');
 }
 const toolsText = detectTools();
 log(toolsText.replace(/\n/g, ' '));
