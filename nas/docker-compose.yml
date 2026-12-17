@@ -28,10 +28,13 @@ services:
       - DAC_READ_SEARCH
       - FOWNER
     env_file: .env
+    # Сеть хоста: Пульс видит домашнюю сеть как сам NAS. Это нужно, чтобы находить
+    # телевизор и другую технику (поиск по SSDP/mDNS не проходит через сеть Docker).
+    # Порт Пульса на NAS тот же: PULS_PORT (по умолчанию 8787).
+    network_mode: host
     environment:
       PULS_ADD_DIRS: /site,/drawings,/pdf,/office
-    ports:
-      - "${PULS_PORT:-8787}:8787"
+      PORT: ${PULS_PORT:-8787}
     volumes:
       # Вход в Claude, настройки и история бесед. Docker создаёт эти тома сам.
       # Не удаляйте их, иначе придётся входить заново.

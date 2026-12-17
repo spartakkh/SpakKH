@@ -57,6 +57,10 @@ RUN /opt/pyenv/bin/pip install --no-cache-dir pypdf pymupdf pytesseract pandas x
 # Голос: edge-tts (озвучка) и faster-whisper (распознавание прямо на NAS, без интернета).
 RUN /opt/pyenv/bin/pip install --no-cache-dir edge-tts \
  || echo "Не удалось поставить edge-tts"
+# Техника: поиск по mDNS, Samsung (Tizen) и LG (webOS).
+RUN for p in zeroconf samsungtvws pywebostv; do \
+      /opt/pyenv/bin/pip install --no-cache-dir "$p" || echo "Не удалось поставить $p"; \
+    done
 RUN /opt/pyenv/bin/pip install --no-cache-dir faster-whisper \
  || echo "Не удалось поставить faster-whisper (останется распознавание через Groq/OpenAI)"
 ENV PATH=/opt/pyenv/bin:/opt/libredwg/bin:$PATH
@@ -90,6 +94,7 @@ COPY config/managed-settings.json /etc/claude-code/managed-settings.json
 RUN chmod 755 /opt/puls/entrypoint.sh /usr/local/bin/puls-login /usr/local/bin/ask-ai \
       /usr/local/bin/tg-bot /usr/local/bin/tg-login /usr/local/bin/puls-guard \
       /usr/local/bin/ms365 /usr/local/bin/puls-voice \
+      /usr/local/bin/puls-devices /usr/local/bin/puls-pc \
  && chmod 644 /etc/claude-code/managed-settings.json \
  && chown -R root:root /opt/puls /etc/claude-code
 

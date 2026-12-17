@@ -14,8 +14,10 @@ const { createTelegramBot } = require('./telegram');
 const security = require('./security');
 const { createUsers } = require('./users');
 const { createVoice } = require('./voice');
+const { createDevices } = require('./devices');
+const { createAgent } = require('./agent');
 
-const VERSION = '0.9.7';
+const VERSION = '0.10.0';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -244,6 +246,46 @@ async function handleVoiceTts(req, res) {
   return res.end(mp3);
 }
 
+const devices = createDevices();
+const agent = createAgent({ catalogFile: path.join(process.env.HOME || '/home/puls', '.puls-pc.json'), log });
+agent.listenLocal(process.env.PULS_AGENT_SOCK || path.join(process.env.HOME || '/home/puls', '.puls-agent.sock'));
+
+// Техника и программа на ПК: только хозяин.
+async function handleOwnerApi(req, res, pathname, url) {
+  if (pathname === '/api/devices' && req.method === 'GET') return sendJson(res, 200, await devices.list());
+  if (pathname === '/api/devices/scan' && req.method === 'POST') {
+    const r = await devices.scan();
+    return sendJson(res, r.ok === false ? 502 : 200, r);
+  }
+  const m = pathname.match(/^\/api\/devices\/([A-Za-z0-9_.:-]{1,64})(?:\/(save|pair|command))?$/);
+  if (m) {
+    const [, id, op] = m;
+    let r;
+    if (!op && req.method === 'DELETE') r = await devices.remove(id);
+    else if (op === 'save' && req.method === 'POST') {
+      const b = await readBody(req);
+      r = await devices.save(id, b);
+    } else if (op === 'pair' && req.method === 'POST') r = await devices.pair(id);
+    else if (op === 'command' && req.method === 'POST') {
+      const b = await readBody(req);
+      r = await devices.command(id, b.command, b.value);
+      audit.write({ ev: 'device_cmd', id, command: String(b.command || '').slice(0, 20), ok: r.ok !== false });
+    } else return sendJson(res, 405, { error: 'Метод не поддерживается' });
+    return sendJson(res, r.ok === false ? 422 : 200, r);
+  }
+  if (pathname === '/api/agent/poll' && req.method === 'GET') return agent.poll(req, res, url.searchParams.get('wait'));
+  if (pathname === '/api/agent/result' && req.method === 'POST') {
+    const b = await readBody(req);
+    return sendJson(res, agent.result(b) ? 200 : 404, { ok: true });
+  }
+  if (pathname === '/api/agent/catalog' && req.method === 'POST') {
+    agent.setCatalog(await readBody(req));
+    return sendJson(res, 200, { ok: true });
+  }
+  if (pathname === '/api/agent/status' && req.method === 'GET') return sendJson(res, 200, agent.status());
+  return null;
+}
+
 const RULES_FILE = process.env.PULS_RULES_FILE || '/opt/puls/template/RULES.md';
 let rulesText = '';
 try {
@@ -283,6 +325,7 @@ function detectTools() {
     fs.existsSync('/usr/bin/pdftotext') ? 'PDF: pdftotext, pdftoppm, pdfinfo есть.' : '',
     fs.existsSync('/usr/bin/tesseract') ? 'Распознавание сканов: tesseract (rus+eng) есть.' : 'tesseract не установлен.',
     fs.existsSync('/usr/local/bin/puls-voice') ? `Голос: ${has('sh', ['-c', 'puls-voice status 2>&1 | tr "\\n" " "'])}` : '',
+    fs.existsSync('/usr/local/bin/puls-devices') ? 'Техника: команда puls-devices есть (поиск и управление ТВ), компьютер хозяина: puls-pc.' : '',
     fs.existsSync('/usr/local/bin/ms365') ? 'Microsoft 365: команда ms365 есть (подключён ли аккаунт: ms365 status).' : '',
   ].filter(Boolean).join('\n');
 }
@@ -595,6 +638,12 @@ const server = http.createServer(async (req, res) => {
       }
       if (isVoice && user.role !== 'owner' && rateLimited(user.id, 'guest', 10)) {
         return sendJson(res, 429, { error: 'Гостевой лимит: не больше 10 сообщений в минуту' });
+      }
+      if (pathname.startsWith('/api/devices') || pathname.startsWith('/api/agent/')) {
+        if (user.role !== 'owner') return sendJson(res, 403, { error: 'Только для хозяина' });
+        const handled = await handleOwnerApi(req, res, pathname, new URL(req.url, 'http://localhost'));
+        if (handled !== null) return handled;
+        return sendJson(res, 404, { error: 'Не найдено' });
       }
       if (pathname === '/api/voice/stt' && req.method === 'POST') return await handleVoiceStt(req, res);
       if (pathname === '/api/voice/tts' && req.method === 'POST') return await handleVoiceTts(req, res);
