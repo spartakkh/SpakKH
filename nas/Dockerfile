@@ -41,6 +41,7 @@ RUN apt-get update \
 # Чертежи: ezdxf (DXF: чтение, правка, создание) и matplotlib (картинки и PDF из чертежей).
 RUN python3 -m venv /opt/pyenv \
  && /opt/pyenv/bin/pip install --no-cache-dir ezdxf matplotlib telethon \
+      python-docx openpyxl python-pptx \
  || echo "Не удалось поставить библиотеки Python (ezdxf, telethon)"
 ENV PATH=/opt/pyenv/bin:/opt/libredwg/bin:$PATH
 COPY --from=libredwg /opt/libredwg /opt/libredwg
@@ -72,6 +73,7 @@ COPY tools/ /usr/local/bin/
 COPY config/managed-settings.json /etc/claude-code/managed-settings.json
 RUN chmod 755 /opt/puls/entrypoint.sh /usr/local/bin/puls-login /usr/local/bin/ask-ai \
       /usr/local/bin/tg-bot /usr/local/bin/tg-login /usr/local/bin/puls-guard \
+      /usr/local/bin/ms365 \
  && chmod 644 /etc/claude-code/managed-settings.json \
  && chown -R root:root /opt/puls /etc/claude-code
 
