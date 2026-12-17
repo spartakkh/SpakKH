@@ -17,7 +17,7 @@ const { createVoice } = require('./voice');
 const { createDevices } = require('./devices');
 const { createAgent } = require('./agent');
 
-const VERSION = '0.10.1';
+const VERSION = '0.10.2';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,

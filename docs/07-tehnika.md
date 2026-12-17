@@ -48,4 +48,5 @@
 - `POST /api/devices/{id}/command` `{"command","value"?}` → `{"ok","result"}` или 422 `{"ok":false,"error"}`
 - Программа на ПК: `GET /api/agent/poll?wait=25` (200 `{"tasks":[…]}` или 204),
   `POST /api/agent/result` `{"id","ok","result"|"error"}`, `POST /api/agent/catalog`, `GET /api/agent/status`.
-  Действия: `pc.open {app|url, browser?}`, `pc.media {key}`.
+  Действия: `pc.open {app|url, browser?}`, `pc.media {key}`, `pc.search {app, query, browser?}`;
+  в catalog поле `searchable` (id сервисов с поиском).

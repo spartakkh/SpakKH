@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 
-const ACTIONS = new Set(['pc.open', 'pc.media']);
+const ACTIONS = new Set(['pc.open', 'pc.media', 'pc.search']);
 
 function createAgent({ catalogFile, log = () => {} }) {
   let catalog = null;
@@ -74,6 +74,7 @@ function createAgent({ catalogFile, log = () => {} }) {
     lastSeen = Date.now();
     const clean = {
       pcApps: Array.isArray(body.pcApps) ? body.pcApps.slice(0, 200) : [],
+      searchable: Array.isArray(body.searchable) ? body.searchable.slice(0, 50).map(String) : [],
       devices: Array.isArray(body.devices) ? body.devices.slice(0, 200) : [],
       agent: body.agent && typeof body.agent === 'object' ? { name: String(body.agent.name || '').slice(0, 60), version: String(body.agent.version || '').slice(0, 20) } : {},
       seen: lastSeen,
