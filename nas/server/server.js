@@ -15,7 +15,7 @@ const security = require('./security');
 const { createUsers } = require('./users');
 const { createVoice } = require('./voice');
 
-const VERSION = '0.9.6';
+const VERSION = '0.9.7';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,

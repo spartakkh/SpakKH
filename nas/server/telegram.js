@@ -70,6 +70,29 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     sessions = {};
   }
   const busy = new Map(); // chatId -> child
+  const waiters = new Map(); // chatId -> [resolve] очередь сообщений, ждущих ответа
+  const placeholder = { kill() {} };
+  function waitTurn(chatId) {
+    if (!busy.has(chatId)) {
+      busy.set(chatId, placeholder);
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const q = waiters.get(chatId) || [];
+      q.push(resolve);
+      waiters.set(chatId, q);
+    });
+  }
+  function releaseTurn(chatId) {
+    const q = waiters.get(chatId);
+    if (q && q.length) {
+      busy.set(chatId, placeholder);
+      q.shift()();
+    } else {
+      waiters.delete(chatId);
+      busy.delete(chatId);
+    }
+  }
   // Голосовые ответы: auto (голосом на голосовое), on (всегда), off. Хранится по чатам.
   const voiceFile = path.join(stateDir, 'telegram-voice.json');
   let voicePrefs = {};
@@ -311,10 +334,6 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
         await send(chatId, 'Запись больше 20 МБ: Телеграм не даёт ботам скачивать такие.');
         return;
       }
-      if (busy.has(chatId)) {
-        await send(chatId, 'Я ещё отвечаю на прошлое сообщение. Подождите или отправьте /stop.');
-        return;
-      }
       call('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
       try {
         const { info, buf } = await fetchFile(audioMsg.file_id);
@@ -374,13 +393,19 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
       await send(chatId, 'Я понимаю текст, голосовые, документы и фото. Это сообщение пустое.');
       return;
     }
-    if (busy.has(chatId)) {
-      await send(chatId, 'Я ещё отвечаю на прошлое сообщение. Подождите или отправьте /stop.');
+    // Пока Пульс отвечает, новые сообщения ждут своей очереди (не больше двух).
+    const queued = busy.has(chatId);
+    if (queued && (waiters.get(chatId) || []).length >= 2) {
+      await send(chatId, 'Я ещё отвечаю, и в очереди уже два сообщения. Подождите или отправьте /stop.');
       return;
     }
+    const turn = waitTurn(chatId); // место в очереди занимаем сразу, до любых await
+    if (queued) await send(chatId, 'Принял, отвечу сразу после текущего ответа.');
+    await turn;
 
     const sessionId = sessions[chatId] || null;
     if (sessionId && running.has(sessionId)) {
+      releaseTurn(chatId);
       await send(chatId, 'Эта беседа сейчас занята в другом окне. Подождите или отправьте /new.');
       return;
     }
@@ -400,7 +425,6 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
           tools.push(ev.name);
         } else if (ev.type === 'done' || ev.type === 'error') {
           clearInterval(typingTimer);
-          busy.delete(chatId);
           if (ev.type === 'done' && ev.session_id) {
             sessions[chatId] = ev.session_id;
             saveSessions();
@@ -417,7 +441,10 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
               }
             })
             .catch((err) => log('telegram: не удалось отправить ответ:', err.message))
-            .finally(resolve);
+            .finally(() => {
+              releaseTurn(chatId);
+              resolve();
+            });
         }
       });
       busy.set(chatId, child);
