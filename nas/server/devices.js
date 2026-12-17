@@ -27,11 +27,12 @@ function createDevices({ bin = process.env.PULS_DEVICES_BIN || 'puls-devices' } 
       return { devices: saved.devices || [], found: found.found || [], scanned_at: found.scanned_at || null };
     },
     scan: () => run(['scan', '--timeout', '6'], 60000),
-    save(id, { name, room } = {}) {
+    save(id, { name, room, brand } = {}) {
       if (!ID.test(id)) return Promise.resolve({ ok: false, error: 'неверный ID' });
       const args = ['save', id];
       if (typeof name === 'string' && name.trim()) args.push('--name', name.trim().slice(0, 60));
       if (typeof room === 'string' && room.trim()) args.push('--room', room.trim().slice(0, 40));
+      if (typeof brand === 'string' && /^[A-Za-z0-9 -]{1,20}$/.test(brand.trim())) args.push('--brand', brand.trim());
       return run(args);
     },
     remove: (id) => (ID.test(id) ? run(['remove', id]) : Promise.resolve({ ok: false, error: 'неверный ID' })),

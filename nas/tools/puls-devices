@@ -313,6 +313,8 @@ def scan(timeout):
         e["mac"] = arp.get(ip)
         brand, kind, driver = classify(e)
         did = dev_id(e["mac"], ip)
+        if did not in data["devices"]:  # добавленное вручную по IP, ещё без MAC
+            did = next((k for k, v in data["devices"].items() if v.get("ip") == ip and not v.get("mac")), did)
         saved = did in data["devices"]
         if saved:  # обновим адрес и описание сохранённого устройства
             data["devices"][did].update(ip=ip, mac=e["mac"] or data["devices"][did].get("mac"),
@@ -341,6 +343,24 @@ def find(data, ref, allow_found=True):
     if matches:
         raise Fail("подходит несколько устройств: " + ", ".join(f"{m['name']} ({m['id']})" for m in matches))
     raise Fail(f"устройство «{ref}» не найдено. Сначала: puls-devices scan")
+
+
+def manual_device(ip, brand=None):
+    """Устройство, добавленное вручную по IP (если поиск его не нашёл)."""
+    if not is_private(ip):
+        raise Fail(f"«{ip}» не найдено среди устройств и не похоже на адрес в домашней сети")
+    brand = (brand or "").lower().strip() or None
+    mac = arp_table().get(ip)
+    if not mac:  # заставим NAS узнать MAC: короткое обращение к устройству
+        try:
+            socket.create_connection((ip, 80), timeout=1).close()
+        except OSError:
+            pass
+        mac = arp_table().get(ip)
+    driver = {"samsung": "samsung", "lg": "lg"}.get(brand) or ("wol" if mac else None)
+    return {"id": dev_id(mac, ip), "name": ip, "ip": ip, "mac": mac, "brand": brand, "model": None,
+            "type": "tv" if driver in ("samsung", "lg") else "other", "driver": driver, "services": [],
+            "location": None, "via": ["manual"]}
 
 
 # ---------- драйверы ----------
@@ -598,7 +618,7 @@ def main(argv):
     rest = []
     i = 0
     while i < len(argv):
-        if argv[i] in ("--name", "--room", "--timeout") and i + 1 < len(argv):
+        if argv[i] in ("--name", "--room", "--timeout", "--brand") and i + 1 < len(argv):
             opts[argv[i][2:]] = argv[i + 1]
             i += 2
         else:
@@ -620,11 +640,16 @@ def main(argv):
         out({"found": devs, "scanned_at": data["scanned_at"]}, fmt(devs))
     elif cmd == "save" and args:
         data = load()
-        dev = find(data, args[0])
+        try:
+            dev = find(data, args[0])
+        except Fail:
+            dev = manual_device(args[0], opts.get("brand"))
         rec = dict(data["devices"].get(dev["id"], {}), **dev)
         rec.pop("saved", None)
         if opts.get("name"):
             rec["name"] = opts["name"][:60]
+        if opts.get("brand") and not rec.get("brand"):
+            rec["brand"] = opts["brand"].lower()[:20]
         if opts.get("room"):
             rec["room"] = opts["room"][:40]
         rec.setdefault("added", time.strftime("%Y-%m-%dT%H:%M:%S"))

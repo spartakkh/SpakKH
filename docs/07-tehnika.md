@@ -43,7 +43,7 @@
 
 - `GET /api/devices` → `{"devices":[…], "found":[…], "scanned_at"}`
 - `POST /api/devices/scan` → `{"found":[{"id","name","ip","mac","brand","model","type","driver","saved"}]}`
-- `POST /api/devices/{id}/save` `{"name"?, "room"?}`; `DELETE /api/devices/{id}`
+- `POST /api/devices/{id}/save` `{"name"?, "room"?, "brand"?}` (вместо id можно IP устройства, которого нет в поиске); `DELETE /api/devices/{id}`
 - `POST /api/devices/{id}/pair` → `{"ok","message"}` (подтвердить на экране ТВ, ждём до 60 с)
 - `POST /api/devices/{id}/command` `{"command","value"?}` → `{"ok","result"}` или 422 `{"ok":false,"error"}`
 - Программа на ПК: `GET /api/agent/poll?wait=25` (200 `{"tasks":[…]}` или 204),
