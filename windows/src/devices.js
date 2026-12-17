@@ -164,7 +164,7 @@
       row2.appendChild(btn('Удалить', async () => {
         if (!confirm(`Убрать «${d.name || d.ip}» из списка?`)) return;
         const res = await puls.devices.remove(d.id);
-        if (!res.ok) out.textContent = explain(res);
+        if (!res.ok || (res.data && res.data.ok === false)) out.textContent = res.ok ? res.data.error : explain(res);
         loadHome();
       }));
       card.appendChild(row2);
@@ -202,8 +202,8 @@
         row.appendChild(btn('Добавить', async () => {
           out.textContent = 'Добавляю…';
           const res = await puls.devices.save(d.id, { name: name.value.trim() || undefined });
-          if (!res.ok) {
-            out.textContent = explain(res);
+          if (!res.ok || (res.data && res.data.ok === false)) {
+            out.textContent = res.ok ? res.data.error || 'Не получилось' : explain(res);
             out.className = 'err-text';
             return;
           }
@@ -273,7 +273,7 @@
     }
     $('scanInfo').textContent = 'Проверяю адрес…';
     const res = await puls.devices.save(ip, { ip, brand: brand || undefined });
-    $('scanInfo').textContent = res.ok ? 'Добавлено.' : explain(res);
+    $('scanInfo').textContent = !res.ok ? explain(res) : res.data && res.data.ok === false ? res.data.error || 'Не получилось' : 'Добавлено.';
     loadHome();
   };
 
