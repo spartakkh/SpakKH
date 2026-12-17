@@ -160,7 +160,7 @@
           apps.appendChild(btn(a.name || a.id, () => command(d, 'app', a.id, out)));
         }
       }));
-      row2.appendChild(btn('Сопрячь заново', () => pair(d, card, out)));
+      row2.appendChild(btn('Сопрячь', () => pair(d, card, out)));
       row2.appendChild(btn('Удалить', async () => {
         if (!confirm(`Убрать «${d.name || d.ip}» из списка?`)) return;
         const res = await puls.devices.remove(d.id);
@@ -273,7 +273,7 @@
     }
     $('scanInfo').textContent = 'Проверяю адрес…';
     const res = await puls.devices.save(ip, { ip, brand: brand || undefined });
-    $('scanInfo').textContent = !res.ok ? explain(res) : res.data && res.data.ok === false ? res.data.error || 'Не получилось' : 'Добавлено.';
+    $('scanInfo').textContent = !res.ok ? explain(res) : res.data && res.data.ok === false ? res.data.error || 'Не получилось' : 'Добавлено. Нажмите «Сопрячь» у устройства выше и подтвердите на экране телевизора.';
     loadHome();
   };
 

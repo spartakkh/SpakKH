@@ -1,7 +1,7 @@
 {
   "name": "puls-windows",
   "productName": "Пульс",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Пульс: программа для Windows (сфера, чат, голос)",
   "main": "src/main.js",
   "author": "SpakKH",
