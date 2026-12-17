@@ -10,13 +10,14 @@ const path = require('node:path');
 
 const MAX_MESSAGE = 4000; // лимит Телеграма 4096 символов, оставляем запас
 
-function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version, inboxDir, drawingsDir, pdfDir }) {
+function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, log, apiBase, audit, users, version, inboxDir, drawingsDir, pdfDir, officeDir }) {
   const fileBase = `${apiBase || 'https://api.telegram.org'}/file/bot${token}`;
   const MAX_FILE = 20 * 1024 * 1024; // больше Телеграм ботам не отдаёт
 
   // Скачивает файл из сообщения в папку «входящие» и возвращает путь.
   const DRAWING_EXT = /\.(dwg|dxf|dwf|dws|dwt)$/i;
   const PDF_EXT = /\.pdf$/i;
+  const OFFICE_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|xltx?|csv|ods|pptx?|pptm|ppsx?|potx?|odp|vsdx?|mpp|one)$/i;
   function canWrite(dir) {
     try {
       fs.accessSync(dir, fs.constants.W_OK);
@@ -32,12 +33,14 @@ function createTelegramBot({ token, allowedIds, stateDir, runClaude, running, lo
     const res = await fetch(`${fileBase}/${info.file_path}`, { signal: AbortSignal.timeout(120000) });
     if (!res.ok) throw new Error(`скачивание: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
-    const day = new Date().toISOString().slice(0, 10);
-    // Чертежи кладём в папку чертежей, PDF в папку PDF (если они подключены), остальное во «входящие».
+    // Дата по часам NAS (TZ контейнера), а не по UTC.
+    const day = new Date().toLocaleDateString('sv-SE');
+    // Чертежи, PDF и документы Office кладём в свои папки (если они подключены), остальное во «входящие».
     const name = wantedName || '';
     let base = inboxDir;
     if (DRAWING_EXT.test(name) && drawingsDir && canWrite(drawingsDir)) base = path.join(drawingsDir, 'Входящие');
     else if (PDF_EXT.test(name) && pdfDir && canWrite(pdfDir)) base = path.join(pdfDir, 'Входящие');
+    else if (OFFICE_EXT.test(name) && officeDir && canWrite(officeDir)) base = path.join(officeDir, 'Входящие');
     const dir = path.join(base, day);
     fs.mkdirSync(dir, { recursive: true });
     const safe = (wantedName || path.basename(info.file_path))

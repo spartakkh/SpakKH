@@ -14,7 +14,7 @@ const { createTelegramBot } = require('./telegram');
 const security = require('./security');
 const { createUsers } = require('./users');
 
-const VERSION = '0.9.4';
+const VERSION = '0.9.5';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -224,6 +224,12 @@ function detectTools() {
     dwg ? `DWG доступен: dwg2dxf и dxf2dwg установлены (${dwg}).` : 'DWG недоступен: LibreDWG не установлен.',
     ezdxf ? `DXF доступен: ezdxf ${ezdxf} установлен.` : 'DXF недоступен: ezdxf не установлен.',
     office ? 'Word, Excel, PowerPoint: python-docx, openpyxl, python-pptx установлены.' : 'Библиотеки для Word, Excel, PowerPoint не установлены.',
+    ['/usr/bin/soffice', '/usr/bin/libreoffice'].some((f) => fs.existsSync(f))
+      ? 'LibreOffice без интерфейса есть: soffice --headless --convert-to ... работает.'
+      : 'LibreOffice не установлен: старые DOC/XLS/PPT конвертировать нечем.',
+    has('python3', ['-c', 'import pypdf, fitz; print("ok")']) ? 'PDF: pypdf и PyMuPDF (fitz) установлены.' : '',
+    fs.existsSync('/usr/bin/pdftotext') ? 'PDF: pdftotext, pdftoppm, pdfinfo есть.' : '',
+    fs.existsSync('/usr/bin/tesseract') ? 'Распознавание сканов: tesseract (rus+eng) есть.' : 'tesseract не установлен.',
     fs.existsSync('/usr/local/bin/ms365') ? 'Microsoft 365: команда ms365 есть (подключён ли аккаунт: ms365 status).' : '',
   ].filter(Boolean).join('\n');
 }
@@ -593,6 +599,7 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
     inboxDir: path.join(config.workdir, 'inbox'),
     drawingsDir: process.env.PULS_DRAWINGS_DIR || '/drawings',
     pdfDir: process.env.PULS_PDF_DIR || '/pdf',
+    officeDir: process.env.PULS_OFFICE_DIR || '/office',
   });
   telegram.start();
   notifyOwner = (text) => telegram.notify(text);

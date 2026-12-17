@@ -29,7 +29,7 @@ services:
       - FOWNER
     env_file: .env
     environment:
-      PULS_ADD_DIRS: /site,/drawings,/pdf
+      PULS_ADD_DIRS: /site,/drawings,/pdf,/office
     ports:
       - "${PULS_PORT:-8787}:8787"
     volumes:
@@ -45,6 +45,7 @@ services:
       # Чертежи. Папку нужно создать на NAS заранее (File Station).
       - ${DRAWINGS_DIR:-/volume1/BaseWork/drawings}:/drawings
       - ${PDF_DIR:-/volume1/BaseWork/pdf}:/pdf
+      - ${OFFICE_DIR:-/volume1/BaseWork/office}:/office
 
 volumes:
   puls-home:
