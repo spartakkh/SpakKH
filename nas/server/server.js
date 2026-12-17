@@ -14,7 +14,7 @@ const { createTelegramBot } = require('./telegram');
 const security = require('./security');
 const { createUsers } = require('./users');
 
-const VERSION = '0.9.2';
+const VERSION = '0.9.3';
 
 // Настройки читаем прямо из файла .env, подключённого в контейнер.
 // Так они применяются при простом перезапуске, и не мешают BOM, \r\n, пробелы и кавычки,
@@ -592,6 +592,7 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
     version: VERSION,
     inboxDir: path.join(config.workdir, 'inbox'),
     drawingsDir: process.env.PULS_DRAWINGS_DIR || '/drawings',
+    pdfDir: process.env.PULS_PDF_DIR || '/pdf',
   });
   telegram.start();
   notifyOwner = (text) => telegram.notify(text);
