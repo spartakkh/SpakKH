@@ -10,6 +10,8 @@ const {
 const config = require('./config');
 const api = require('./api');
 const skins = require('./skins');
+const pcapps = require('./pcapps');
+const { createAgent } = require('./agent');
 
 const ASSETS = path.join(__dirname, '..', 'assets');
 const IS_DEV = process.argv.includes('--dev');
@@ -32,6 +34,7 @@ let tokenRejected = false;
 let pauseUntil = 0;
 const MAX_MESSAGE_BYTES = 200 * 1024;
 let currentSkin = null;
+let agent = null;
 
 function sendSkin(skin) {
   if (orbWin && !orbWin.isDestroyed()) orbWin.webContents.send('orb:skin', skin);
@@ -63,6 +66,15 @@ function start() {
   registerHotkeys();
   applyAutostart();
   healthLoop();
+  agent = createAgent({
+    canRun: () => state.conn === 'ok' && !tokenRejected,
+    onAction: (text) => {
+      if (!chatWin.isDestroyed()) chatWin.webContents.send('chat:prefill', { info: text });
+      if (config.get('notify') && Notification.isSupported() && !(chatWin.isVisible() && chatWin.isFocused())) {
+        new Notification({ title: 'Пульс', body: text, icon: path.join(ASSETS, 'icon.png'), silent: true }).show();
+      }
+    },
+  });
 }
 
 // ---------- окна ----------
@@ -522,6 +534,74 @@ ipcMain.handle('voice:transcribe', async (e, audio, model, lang) => {
     state.voice = 'idle';
     pushState();
   }
+});
+
+// ---------- техника дома (через NAS) ----------
+
+async function wrap(fn) {
+  try {
+    return { ok: true, data: await fn() };
+  } catch (err) {
+    if (['TOKEN', 'LIMIT', 'ACCESS', 'ACCESS_DENIED'].includes(err.code)) handleServerError(err);
+    return { ok: false, code: err.code || '', error: err.message };
+  }
+}
+ipcMain.handle('devices:list', () => wrap(() => api.devices.list()));
+ipcMain.handle('devices:scan', () => wrap(() => api.devices.scan()));
+ipcMain.handle('devices:save', (e, id, data) => wrap(() => api.devices.save(id, data)));
+ipcMain.handle('devices:remove', (e, id) => wrap(() => api.devices.remove(id)));
+ipcMain.handle('devices:pair', (e, id, data) => wrap(() => api.devices.pair(id, data)));
+ipcMain.handle('devices:command', (e, id, command, value) => wrap(() => api.devices.command(id, command, value)));
+
+// ---------- приложения на ПК ----------
+
+function pcView() {
+  return {
+    apps: pcapps.list(),
+    browsers: pcapps.browsers().map((b) => ({ id: b.id, name: b.name })),
+    browser: config.get('pcBrowser'),
+    anyUrl: config.get('pcAllowAnyUrl'),
+    preferDesktop: config.get('pcPreferDesktop'),
+    agentEnabled: config.get('agentEnabled'),
+    agentStatus: agent ? agent.status() : 'off',
+  };
+}
+function pcChanged() {
+  if (agent) agent.catalogChanged();
+  return pcView();
+}
+ipcMain.handle('pc:view', () => pcView());
+ipcMain.handle('pc:open', (e, args) => wrap(() => pcapps.open(args)));
+ipcMain.handle('pc:media', (e, key) => wrap(async () => pcapps.media(key)));
+ipcMain.handle('pc:enable', (e, id, on) => {
+  pcapps.setEnabled(id, on);
+  return pcChanged();
+});
+ipcMain.handle('pc:settings', (e, patch) => {
+  const allowed = {};
+  for (const k of ['pcBrowser', 'pcAllowAnyUrl', 'pcPreferDesktop', 'agentEnabled']) if (k in patch) allowed[k] = patch[k];
+  config.set(allowed);
+  return pcChanged();
+});
+ipcMain.handle('pc:add', async (e, data) => {
+  try {
+    pcapps.addCustom(data);
+    return { ok: true, view: pcChanged() };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+ipcMain.handle('pc:remove', (e, id) => {
+  pcapps.removeCustom(id);
+  return pcChanged();
+});
+ipcMain.handle('pc:pickExe', async () => {
+  const r = await dialog.showOpenDialog(chatWin, {
+    title: 'Выберите программу',
+    properties: ['openFile'],
+    filters: [{ name: 'Программы', extensions: ['exe', 'lnk'] }],
+  });
+  return r.canceled ? '' : r.filePaths[0];
 });
 
 // Распознавание на сервере; если сервер не умеет или недоступен, на этом ПК.

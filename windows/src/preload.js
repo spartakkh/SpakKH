@@ -41,6 +41,26 @@ contextBridge.exposeInMainWorld('puls', {
   onFocus: on('chat:focus'),
   onPrefill: on('chat:prefill'),
   onSkin: on('orb:skin'),
+  // техника дома (через NAS)
+  devices: {
+    list: () => ipcRenderer.invoke('devices:list'),
+    scan: () => ipcRenderer.invoke('devices:scan'),
+    save: (id, data) => ipcRenderer.invoke('devices:save', id, data),
+    remove: (id) => ipcRenderer.invoke('devices:remove', id),
+    pair: (id, data) => ipcRenderer.invoke('devices:pair', id, data),
+    command: (id, command, value) => ipcRenderer.invoke('devices:command', id, command, value),
+  },
+  // приложения на ПК
+  pc: {
+    view: () => ipcRenderer.invoke('pc:view'),
+    open: (args) => ipcRenderer.invoke('pc:open', args),
+    media: (key) => ipcRenderer.invoke('pc:media', key),
+    enable: (id, on) => ipcRenderer.invoke('pc:enable', id, on),
+    settings: (patch) => ipcRenderer.invoke('pc:settings', patch),
+    add: (data) => ipcRenderer.invoke('pc:add', data),
+    remove: (id) => ipcRenderer.invoke('pc:remove', id),
+    pickExe: () => ipcRenderer.invoke('pc:pickExe'),
+  },
   // варианты аномалии
   listSkins: () => ipcRenderer.invoke('skins:list'),
   selectSkin: (id) => ipcRenderer.invoke('skins:select', id),

@@ -112,3 +112,30 @@ textarea::-webkit-scrollbar { width: 0; }
 .settings input[type=range] { width: 100%; accent-color: var(--accent); }
 .msg { animation: appear .18s ease-out; }
 @keyframes appear { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+.tabs { display: flex; gap: 4px; }
+.tab { background: none; border: 0; color: var(--muted); padding: 4px 10px; border-radius: 8px; font-weight: 600; }
+.tab.active { background: #1a2236; color: var(--text); }
+.cards { display: flex; flex-direction: column; gap: 8px; }
+.card { background: var(--panel); border: 1px solid #1f2a42; border-radius: 10px; padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; }
+.card .title { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.card .title b { font-size: 14px; }
+.card .meta { color: var(--muted); font-size: 12px; }
+.card .btn-row button { padding: 4px 9px; font-size: 13px; }
+.card .apps { display: flex; flex-wrap: wrap; gap: 6px; }
+.card .apps button { font-size: 12px; padding: 3px 8px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { border-radius: 16px !important; padding: 5px 12px !important; }
+.chip.active { background: linear-gradient(135deg, var(--accent), var(--accent2)) !important; color: #08101e; border: 0 !important; font-weight: 600; }
+.step { font-size: 13px; margin-top: 4px; }
+.notice { background: #2a1f0d; border: 1px solid #5a4316; color: #ffe2a8; border-radius: 10px; padding: 8px 10px; font-size: 13px; }
+.applist { display: flex; flex-direction: column; gap: 4px; }
+.app-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.app-row span { flex: 1; }
+.app-row button { padding: 2px 9px !important; }
+.media button { font-size: 16px; padding: 5px 10px !important; }
+details summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+details[open] { display: flex; flex-direction: column; gap: 8px; }
+.settings input#manualIp { flex: 1; background: var(--panel2); color: var(--text); border: 1px solid #2a3654; border-radius: 8px; padding: 7px 9px; font: inherit; }
+.ok-text { color: var(--ok); }
+.err-text { color: #ff9aa2; }

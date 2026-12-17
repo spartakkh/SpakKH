@@ -560,6 +560,7 @@ async function loadSettings() {
 }
 
 function openSettings() {
+  $('devices').classList.add('hidden');
   loadSettings();
   $('saveResult').textContent = '';
   $('settings').classList.remove('hidden');

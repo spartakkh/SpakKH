@@ -141,6 +141,7 @@ function request({ method = 'GET', path, body, raw, rawType, binary = false, hea
       res.on('error', fail);
     });
     req.on('error', (err) => fail(new Error(humanNetError(err))));
+    req.on('abort', () => fail(Object.assign(new Error('Запрос отменён'), { code: 'ABORTED' })));
     if (signal) signal.addEventListener('abort', () => req.abort(), { once: true });
     if (body !== undefined) req.write(JSON.stringify(body));
     if (raw !== undefined) req.write(raw);
@@ -228,6 +229,36 @@ async function voiceTts(text, lang) {
   return r.buf;
 }
 
+// Обычный JSON-запрос к ядру с разбором ошибок.
+async function call(method, path, body, opts = {}) {
+  const r = await request({ method, path, body, ...opts });
+  const e = checkReply(r);
+  if (e) throw e;
+  if (r.status === 404 && (!r.json || r.json.error === 'Не найдено')) {
+    throw new ServerError('Ядро Пульса на NAS ещё не умеет это. Обновите puls-core.', 'NOT_SUPPORTED');
+  }
+  if (r.status === 204) return null;
+  if (r.status < 200 || r.status >= 300) throw new ServerError((r.json && r.json.error) || `Код ${r.status}`, 'HTTP');
+  return r.json;
+}
+
+// Техника дома: поиск, сопряжение и управление делает NAS, программа только показывает.
+const devices = {
+  list: () => call('GET', '/api/devices'),
+  scan: () => call('POST', '/api/devices/scan', {}),
+  save: (id, data) => call('POST', `/api/devices/${encodeURIComponent(id)}/save`, data || {}),
+  remove: (id) => call('DELETE', `/api/devices/${encodeURIComponent(id)}`),
+  pair: (id, data) => call('POST', `/api/devices/${encodeURIComponent(id)}/pair`, data || {}),
+  command: (id, command, value) => call('POST', `/api/devices/${encodeURIComponent(id)}/command`, value === undefined ? { command } : { command, value }),
+};
+
+// Канал «ядро → ПК»: Пульс просит открыть приложение или нажать медиаклавишу.
+const agent = {
+  poll: (signal) => call('GET', '/api/agent/poll?wait=25', undefined, { signal }),
+  result: (data) => call('POST', '/api/agent/result', data),
+  catalog: (data) => call('POST', '/api/agent/catalog', data),
+};
+
 async function stop(sessionId) {
   if (!sessionId) return;
   await request({ method: 'POST', path: '/api/stop', body: { session_id: sessionId } }).catch(() => {});
@@ -274,4 +305,4 @@ async function logoutAccess() {
   await ses().clearStorageData({ storages: ['cookies'] });
 }
 
-module.exports = { health, status, chat, stop, voiceStt, voiceTts, login, logoutAccess, AccessError, isAllowedUrl, OFFICIAL_URL };
+module.exports = { health, status, chat, stop, voiceStt, voiceTts, devices, agent, login, logoutAccess, AccessError, isAllowedUrl, OFFICIAL_URL };
